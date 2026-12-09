@@ -10,6 +10,7 @@ pub mod db;
 pub mod fsutil;
 pub mod import_tynec;
 pub mod ipc;
+pub mod keys;
 pub mod knock;
 pub mod library;
 pub mod model;

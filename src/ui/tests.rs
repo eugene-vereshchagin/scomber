@@ -428,7 +428,12 @@ fn menus_open_with_alt_hotkeys_and_mouse() {
     let (x, y) = t.find("Клавиши");
     t.click(x, y);
     assert!(t.draw().contains("на цели — сессия в окне"));
-    t.key(KeyCode::PageDown).key(KeyCode::PageDown);
+    for _ in 0..10 {
+        if t.draw().contains("F10, Alt+буква") {
+            break;
+        }
+        t.key(KeyCode::PageDown);
+    }
     assert!(t.draw().contains("F10, Alt+буква"), "{}", t.draw());
 }
 
@@ -927,4 +932,97 @@ fn session_to_an_address_is_remembered_as_candidate() {
             .any(|(k, s, ..)| k.contains("nowhere.invalid") && s == &[crate::candidates::Source::Scomber]),
         "{stored:?}"
     );
+}
+
+// ---- SSH keys (phase 7) ----
+
+/// An ssh that "logs in" with the -i key: it writes OpenSSH's own debug lines to -E.
+fn fake_key_ssh(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join("ssh");
+    fs::write(
+        &p,
+        r#"#!/bin/sh
+log=/dev/null; key=
+while [ $# -gt 0 ]; do case "$1" in -E) log=$2; shift;; -i) key=$2; shift;; -o|-p|-J|-F) shift;; --) shift; break;; esac; shift; done
+fp=$(ssh-keygen -lf "$key.pub" | cut -d" " -f2)
+echo "debug1: Server accepts key: $key ED25519 $fp explicit" >> "$log"
+echo "Authenticated to lab ([10.0.0.5]:22) using \"publickey\"." >> "$log"
+cat > /dev/null
+echo scomber:added
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[test]
+fn keys_window_creates_checks_and_records_a_key() {
+    if std::process::Command::new("ssh-keygen")
+        .arg("-?")
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_err()
+    {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let ssh = fake_key_ssh(home.path());
+    let mut t = T::new();
+    t.app.set_db(crate::db::Db::open_in_memory().unwrap());
+    t.app.set_home(home.path(), ssh.to_str().unwrap());
+    t.mods(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    t.app.wait_keys();
+    let s = t.draw();
+    assert!(
+        s.contains(" Ключи SSH ") && s.contains("Ключей нет. F7 — создать."),
+        "{s}"
+    );
+
+    // F7: a new key, the file name in the temporary home.
+    t.key(KeyCode::F(7));
+    assert_eq!(t.app.top_dialog_title().as_deref(), Some("Новый ключ ed25519"));
+    let file = home.path().join(".ssh/id_test");
+    t.mods(KeyCode::Char('a'), KeyModifiers::CONTROL)
+        .typed(file.to_str().unwrap());
+    t.key(KeyCode::Tab)
+        .key(KeyCode::Tab)
+        .typed("фраза")
+        .key(KeyCode::Tab)
+        .typed("фраз")
+        .key(KeyCode::F(2));
+    assert!(t.draw().contains("фразы не совпадают"), "{}", t.draw());
+    t.typed("а").key(KeyCode::F(2));
+    t.app.wait_keys();
+    let s = t.draw();
+    assert!(
+        s.contains("ключ id_test создан") && s.contains("id_test") && s.contains("ED25519"),
+        "{s}"
+    );
+    assert!(s.contains("с парольной фразой"), "{s}");
+    assert_eq!(crate::keys::is_encrypted(&file), Some(true));
+
+    // F3 on root@lab (selected in the library): the key works, write it in.
+    t.key(KeyCode::F(3));
+    assert_eq!(t.app.top_dialog_title().as_deref(), Some("Проверить ключ id_test"));
+    t.key(KeyCode::F(2));
+    t.app.wait_keys();
+    assert_eq!(
+        t.app.top_dialog_title().as_deref(),
+        Some("Ключ подходит"),
+        "{}",
+        t.draw()
+    );
+    t.key(KeyCode::Enter);
+    let lab = t.app.library().target(&"root@lab".parse().unwrap()).unwrap().clone();
+    assert_eq!(
+        lab.identity.first().map(|i| crate::paths::expand_tilde(i)),
+        Some(file.clone()),
+        "{lab:?}"
+    );
+    // The journal knows where the key got in; the window shows it.
+    t.app.wait_keys();
+    let s = t.draw();
+    assert!(s.contains("Пускал: root@lab (1,"), "{s}");
 }

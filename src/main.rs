@@ -61,6 +61,13 @@ enum Command {
     Reload,
     /// Stop the daemon and all its tunnels
     Shutdown,
+    /// SSH keys: list, create, install on a target, check, revoke
+    Keys {
+        #[command(subcommand)]
+        action: Option<KeysCmd>,
+    },
+    /// Show what the terminal sends for each key (Ctrl+Esc, Ctrl+] …)
+    Keytest,
     /// Addresses you used that are not in the library yet
     Candidates {
         /// Also show the hidden ones
@@ -69,9 +76,185 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum KeysCmd {
+    /// Local and agent keys, and where each one got in
+    List,
+    /// Create an ed25519 key (ssh-keygen asks for the passphrase)
+    New {
+        /// Key file, for example ~/.ssh/id_ed25519_work
+        file: PathBuf,
+        /// Comment in the key; user@host of this machine by default
+        #[arg(long)]
+        comment: Option<String>,
+    },
+    /// Install a key on a target, like ssh-copy-id
+    Install { target: String, key: String },
+    /// Check that the key alone logs in to the target
+    Check { target: String, key: String },
+    /// Remove the key from the target's authorized_keys
+    Revoke {
+        target: String,
+        key: String,
+        /// Do not ask for confirmation
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
 /// The command line in the chosen language (also used for man pages).
 pub fn cli_command() -> clap::Command {
     localize(Cli::command())
+}
+
+/// Answers that mean yes, in both languages.
+const YES: &[&str] = &["y", "Y", "yes", "д", "Д", "да"]; // i18n: data
+
+fn keys_command(paths: &Paths, library_path: &std::path::Path, action: KeysCmd) -> anyhow::Result<ExitCode> {
+    use scomber::keys;
+    let ssh_dir = paths.home.join(".ssh");
+    let settings = scomber::settings::Settings::load(&paths.settings_file())?;
+    let all = keys::list(&ssh_dir);
+    let key_of = |name: &str| {
+        keys::find(&all, &ssh_dir, name).ok_or_else(|| {
+            anyhow::anyhow!(tf!(
+                "ключ «{name}» не найден (путь, имя файла в ~/.ssh или отпечаток SHA256:…)",
+                "key \"{name}\" not found (a path, a file name in ~/.ssh or a SHA256:… fingerprint)"
+            ))
+        })
+    };
+    let target_of = |name: &str| -> anyhow::Result<scomber::model::Target> {
+        let lib = Library::load(library_path)?;
+        let key: scomber::model::TargetKey = name.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+        Ok(lib
+            .target(&key)
+            .cloned()
+            .unwrap_or_else(|| scomber::model::Target::new(key)))
+    };
+    let log = || {
+        let dir = paths.ssh_log_dir();
+        let _ = scomber::fsutil::ensure_private_dir(&dir);
+        dir.join(format!("keys-{}.log", std::process::id()))
+    };
+    let db = Db::open(&paths.database_file()).ok();
+    let started = scomber::daemon::now();
+    let report = |o: keys::Outcome, target: &scomber::model::Target, kind: &str| {
+        if let Some(db) = &db {
+            keys::journal(db, &target.key, kind, started, &o);
+        }
+        if o.ok {
+            println!("{}", o.message);
+            Ok(ExitCode::SUCCESS)
+        } else {
+            eprintln!("scomber: {}", o.message);
+            Ok(ExitCode::FAILURE)
+        }
+    };
+    match action {
+        KeysCmd::List => {
+            let usage = db.as_ref().and_then(|d| d.key_usage().ok()).unwrap_or_default();
+            if all.is_empty() {
+                println!(
+                    "{}",
+                    t!(
+                        "Ключей нет: ни в ~/.ssh, ни в agent.",
+                        "No keys: none in ~/.ssh or in the agent."
+                    )
+                );
+            }
+            for k in &all {
+                let mut flags = Vec::new();
+                if k.in_agent {
+                    flags.push(t!("в agent", "in agent"));
+                }
+                match k.encrypted {
+                    Some(true) => flags.push(t!("с фразой", "passphrase")),
+                    Some(false) => flags.push(t!("без фразы", "no passphrase")),
+                    None => {}
+                }
+                println!(
+                    "{:<28} {:<8} {}  {}  [{}]",
+                    k.name(),
+                    k.key_type,
+                    k.fingerprint,
+                    k.comment,
+                    flags.join(", ")
+                );
+                for (_, target, n, last) in usage.iter().filter(|u| u.0 == k.fingerprint) {
+                    println!(
+                        "{:<28} {}",
+                        "",
+                        tf!(
+                            "пускал на {target}: {n} раз, последний {}",
+                            "got in to {target}: {n} times, last {}",
+                            scomber::ui::fmt_date(*last)
+                        )
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        KeysCmd::New { file, comment } => {
+            let file = scomber::paths::expand_tilde(&file.to_string_lossy());
+            if file.exists() {
+                anyhow::bail!(tf!("{} уже существует", "{} already exists", file.display()));
+            }
+            let comment = comment.unwrap_or_else(|| {
+                let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+                format!("{}@{}", std::env::var("USER").unwrap_or_default(), host.trim())
+            });
+            let st = std::process::Command::new("ssh-keygen")
+                .args(["-t", "ed25519", "-C", &comment, "-f"])
+                .arg(&file)
+                .status()?;
+            Ok(if st.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        KeysCmd::Install { target, key } => {
+            let (t, k) = (target_of(&target)?, key_of(&key)?);
+            report(
+                keys::install(&t, &settings, &keys::Asking::Terminal, &log(), &k),
+                &t,
+                "copy-id",
+            )
+        }
+        KeysCmd::Check { target, key } => {
+            let (t, k) = (target_of(&target)?, key_of(&key)?);
+            report(
+                keys::verify(&t, &settings, &keys::Asking::Terminal, &log(), &k),
+                &t,
+                "key-check",
+            )
+        }
+        KeysCmd::Revoke { target, key, yes } => {
+            let (t, k) = (target_of(&target)?, key_of(&key)?);
+            if !yes {
+                eprint!(
+                    "{} ",
+                    tf!(
+                        "Убрать ключ {} из authorized_keys на {}? Если это единственный способ входа, доступ пропадёт. [y/N]",
+                        "Remove key {} from authorized_keys on {}? If it is the only way in, access is lost. [y/N]",
+                        k.name(),
+                        t.key
+                    )
+                );
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !YES.contains(&answer.trim()) {
+                    println!("{}", t!("Отменено.", "Cancelled."));
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+            report(
+                keys::revoke(&t, &settings, &keys::Asking::Terminal, &log(), &k),
+                &t,
+                "key-revoke",
+            )
+        }
+    }
 }
 
 // i18n: russian overlay begin
@@ -116,6 +299,14 @@ fn localize(cmd: clap::Command) -> clap::Command {
         ("reload", "Перечитать library.toml в работающем демоне"),
         ("shutdown", "Остановить демон и все его туннели"),
         ("candidates", "Адреса, куда вы ходили, которых ещё нет в библиотеке"),
+        (
+            "keys",
+            "Ключи SSH: список, создание, установка на цель, проверка, отзыв",
+        ),
+        (
+            "keytest",
+            "Показать, что терминал присылает на каждое нажатие (Ctrl+Esc, Ctrl+] …)",
+        ),
     ] {
         cmd = sub(name, about)(cmd);
     }
@@ -134,6 +325,40 @@ fn localize(cmd: clap::Command) -> clap::Command {
         });
     }
     let cmd = cmd.mut_subcommand("candidates", |s| s.mut_arg("all", |a| a.help("Показать и скрытые")));
+    let cmd = cmd.mut_subcommand("keys", |k| {
+        let mut k = k
+            .help_template("{about-with-newline}\nИспользование: {usage}\n\n{all-args}{after-help}")
+            .subcommand_help_heading("Команды");
+        for (name, about) in [
+            ("list", "Ключи на этой машине и в agent, и куда каждый пускал"),
+            ("new", "Создать ключ ed25519 (парольную фразу спросит ssh-keygen)"),
+            ("install", "Установить ключ на цель, как ssh-copy-id"),
+            ("check", "Проверить, что цель пускает по одному этому ключу"),
+            ("revoke", "Убрать ключ из authorized_keys цели"),
+        ] {
+            k = k.mut_subcommand(name, |s| {
+                s.about(about)
+                    .help_template("{about-with-newline}\nИспользование: {usage}\n\n{all-args}{after-help}")
+                    .mut_args(|a| {
+                        let heading = if a.is_positional() {
+                            "Аргументы"
+                        } else {
+                            "Параметры"
+                        };
+                        a.help_heading(heading)
+                    })
+            });
+        }
+        k.mut_subcommand("new", |s| {
+            s.mut_arg("file", |a| a.help("Файл ключа, например ~/.ssh/id_ed25519_work"))
+                .mut_arg("comment", |a| {
+                    a.help("Комментарий в ключе; по умолчанию user@host этой машины")
+                })
+        })
+        .mut_subcommand("revoke", |s| {
+            s.mut_arg("yes", |a| a.help("Не спрашивать подтверждения"))
+        })
+    });
     cmd.mut_subcommand("import-tynec", |s| {
         s.mut_arg("file", |a| {
             a.help("Путь к config.json; по умолчанию ~/.config/tynec/config.json")
@@ -239,6 +464,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Some(Command::Keytest) => {
+            scomber::ui::keytest()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Keys { action }) => keys_command(&paths, &library_path, action.unwrap_or(KeysCmd::List)),
         Some(Command::Candidates { all }) => {
             let lib = Library::load(&library_path)?;
             let settings = scomber::settings::Settings::load(&paths.settings_file())?;

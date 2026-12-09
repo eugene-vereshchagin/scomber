@@ -300,6 +300,19 @@ impl Db {
         Ok(())
     }
 
+    /// Where each key fingerprint got in: fingerprint, target, times, last time.
+    pub fn key_usage(&self) -> anyhow::Result<Vec<(String, String, i64, i64)>> {
+        let mut st = self.conn.prepare(
+            "SELECT auth_key_fp, target, COUNT(*), MAX(started_at) FROM sessions
+             WHERE auth_method = 'publickey' AND auth_key_fp IS NOT NULL
+             GROUP BY auth_key_fp, target ORDER BY MAX(started_at) DESC",
+        )?;
+        let rows = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Per target (and tunnel bind): last use, count, total seconds, last auth, failures.
     pub fn audit(&self, now: i64) -> anyhow::Result<Vec<AuditRow>> {
         let mut st = self.conn.prepare(

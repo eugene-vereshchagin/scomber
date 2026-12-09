@@ -60,6 +60,7 @@ pub enum Cmd {
     ShowAudit,
     ShowCandidates,
     SessionByAddress,
+    ShowKeys,
     OpenSession,
     SessionFullTerminal,
     SessionNewWindow,
@@ -171,6 +172,7 @@ static MENUS: &[Menu] = &[
             item(tx!("С~о~единения", "~C~onnections"), "Alt+3", Cmd::ShowConnections),
             item(tx!("~Р~евизия", "~A~udit"), "Alt+4", Cmd::ShowAudit),
             item(tx!("~К~андидаты", "Can~d~idates"), "Alt+5", Cmd::ShowCandidates),
+            item(tx!("К~л~ючи SSH", "SSH ke~y~s"), "Ctrl+K", Cmd::ShowKeys),
             SEP,
             item(tx!("~С~ледующее", "~N~ext"), "F6", Cmd::NextWindow),
             item(tx!("Разверну~т~ь", "~Z~oom"), "F5", Cmd::Zoom),
@@ -203,6 +205,7 @@ pub enum WinKind {
     Connections,
     Audit,
     Candidates,
+    Keys,
     /// An interactive session, by `Session::id`.
     Session(u32),
 }
@@ -227,7 +230,7 @@ impl Window {
             WinKind::Connections => Some(3),
             WinKind::Audit => Some(4),
             WinKind::Candidates => Some(5),
-            WinKind::Help | WinKind::Vault => None,
+            WinKind::Help | WinKind::Vault | WinKind::Keys => None,
             WinKind::Session(id) => (id + 5 <= 9).then_some((id + 5) as u8),
         }
     }
@@ -240,6 +243,7 @@ impl Window {
             WinKind::Connections => t!("Соединения", "Connections"),
             WinKind::Audit => t!("Ревизия", "Audit"),
             WinKind::Candidates => t!("Кандидаты", "Candidates"),
+            WinKind::Keys => t!("Ключи SSH", "SSH keys"),
             WinKind::Session(_) => t!("Сессия", "Session"),
         }
     }
@@ -310,6 +314,38 @@ enum FormKind {
     ChangeMaster,
     /// A one-off session to an address that is not in the library.
     Address,
+    /// Create a key.
+    KeyNew,
+    /// Install, check or revoke the selected key on a target.
+    KeyOp(KeyOp, Box<crate::keys::KeyInfo>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyOp {
+    Install,
+    Check,
+    Revoke,
+}
+
+impl KeyOp {
+    fn journal_kind(self) -> &'static str {
+        match self {
+            KeyOp::Install => "copy-id",
+            KeyOp::Check => "key-check",
+            KeyOp::Revoke => "key-revoke",
+        }
+    }
+}
+
+/// A key operation finished in the background.
+struct KeyJob {
+    op: Option<KeyOp>,
+    target: Option<Target>,
+    key: crate::keys::KeyInfo,
+    outcome: crate::keys::Outcome,
+    started: i64,
+    /// The askpass token to hand back to the daemon.
+    token: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,6 +362,12 @@ enum Choice {
     PromptNo(u64),
     /// Remove the vault entry with this index in `App::vault.entries`.
     VaultDelete(usize),
+    /// After a successful key check: write the key into the target, maybe forget its password.
+    KeyRecord {
+        forget_password: bool,
+    },
+    /// Revoke confirmed.
+    KeyRevoke,
 }
 
 #[derive(Debug, Clone)]
@@ -434,6 +476,13 @@ pub struct App {
     candidates_announced: bool,
     /// Where shell history and ~/.ssh are: $HOME, a temporary one in tests.
     home: Option<std::path::PathBuf>,
+    /// SSH keys and where each got in (fingerprint, target, times, last).
+    keys: Vec<crate::keys::KeyInfo>,
+    key_usage: Vec<(String, String, i64, i64)>,
+    keys_rx: Option<std::sync::mpsc::Receiver<Vec<crate::keys::KeyInfo>>>,
+    key_jobs: Vec<std::sync::mpsc::Receiver<KeyJob>>,
+    /// Waiting for an answer: the key to write into a target / to revoke there.
+    key_pending: Option<(Target, crate::keys::KeyInfo)>,
 }
 
 /// An ssh to run with the real terminal, Scomber suspended meanwhile.
@@ -501,6 +550,11 @@ impl App {
             } else {
                 std::env::var_os("HOME").map(std::path::PathBuf::from)
             },
+            keys: Vec::new(),
+            key_usage: Vec::new(),
+            keys_rx: None,
+            key_jobs: Vec::new(),
+            key_pending: None,
         };
         app.open_window(WinKind::Log);
         app.open_window(WinKind::Library);
@@ -605,7 +659,7 @@ impl App {
             WinKind::Log => Rect::new(d.x, d.bottom().saturating_sub(log_h), d.width, log_h),
             WinKind::Help => tv::centered(d, 72, d.height),
             WinKind::Vault => tv::centered(d, 84, 18),
-            WinKind::Connections | WinKind::Audit | WinKind::Candidates => Rect::new(
+            WinKind::Connections | WinKind::Audit | WinKind::Candidates | WinKind::Keys => Rect::new(
                 d.x,
                 d.y,
                 d.width,
@@ -640,6 +694,25 @@ impl App {
                     ));
                 }
             }
+        }
+        if let Some(rx) = &self.keys_rx
+            && let Ok(keys) = rx.try_recv()
+        {
+            self.keys_rx = None;
+            self.keys = keys;
+            self.dirty = true;
+        }
+        let mut done = Vec::new();
+        self.key_jobs.retain(|rx| match rx.try_recv() {
+            Ok(job) => {
+                done.push(job);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(_) => false,
+        });
+        for job in done {
+            self.key_job_done(job);
         }
         let mut said = Vec::new();
         for s in &mut self.sessions {
@@ -880,6 +953,10 @@ impl App {
                 self.open_window(WinKind::Candidates);
             }
             Cmd::SessionByAddress => self.open_form(FormKind::Address),
+            Cmd::ShowKeys => {
+                self.load_keys();
+                self.open_window(WinKind::Keys);
+            }
             Cmd::ShowAudit => {
                 self.audit = None;
                 self.open_window(WinKind::Audit);
@@ -1368,6 +1445,84 @@ impl App {
                 ],
                 0,
             ),
+            FormKind::KeyNew => {
+                let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+                let user = std::env::var("USER").unwrap_or_default();
+                let mut file = Editor::default();
+                let base = "~/.ssh/id_ed25519_scomber";
+                let mut name = base.to_string();
+                let mut n = 2;
+                while crate::paths::expand_tilde(&name).exists() {
+                    name = format!("{base}{n}");
+                    n += 1;
+                }
+                file.set_text(&name);
+                let mut comment = Editor::default();
+                comment.set_text(&format!("{user}@{}", host.trim()));
+                (
+                    t!("Новый ключ ed25519", "New ed25519 key").to_string(),
+                    vec![
+                        Field::Input {
+                            label: t!("~Ф~айл", "~F~ile"),
+                            ed: file,
+                        },
+                        Field::Input {
+                            label: t!("~К~омментарий", "~C~omment"),
+                            ed: comment,
+                        },
+                        Field::Input {
+                            label: t!("~П~арольная фраза (можно пустую)", "~P~assphrase (may be empty)"),
+                            ed: Editor::secret(),
+                        },
+                        Field::Input {
+                            label: t!("~П~овторите", "~R~epeat"),
+                            ed: Editor::secret(),
+                        },
+                    ],
+                    0,
+                )
+            }
+            FormKind::KeyOp(op, key) => {
+                let mut target = Editor::default();
+                if let Some(t) = self.selected_target() {
+                    target.set_text(&t.key.to_string());
+                }
+                let name = key.name();
+                let (title, note) = match op {
+                    KeyOp::Install => (
+                        tf!("Установить ключ {name}", "Install key {name}"),
+                        t!(
+                            "Ключ добавится в ~/.ssh/authorized_keys цели. Войти нужно тем, что работает сейчас (пароль, другой ключ).",
+                            "The key is added to the target's ~/.ssh/authorized_keys. Log in with what works now (a password, another key)."
+                        ),
+                    ),
+                    KeyOp::Check => (
+                        tf!("Проверить ключ {name}", "Check key {name}"),
+                        t!(
+                            "Вход только этим ключом: без agent, без других ключей и паролей.",
+                            "Logs in with this key alone: no agent, no other keys or passwords."
+                        ),
+                    ),
+                    KeyOp::Revoke => (
+                        tf!("Отозвать ключ {name}", "Revoke key {name}"),
+                        t!(
+                            "Строки с этим ключом уберутся из ~/.ssh/authorized_keys цели.",
+                            "Lines with this key are removed from the target's ~/.ssh/authorized_keys."
+                        ),
+                    ),
+                };
+                (
+                    title,
+                    vec![
+                        Field::Input {
+                            label: t!("~Ц~ель — user@host[:port]", "~T~arget — user@host[:port]"),
+                            ed: target,
+                        },
+                        Field::Note(note.into()),
+                    ],
+                    0,
+                )
+            }
             FormKind::Address => (
                 t!("Сессия по адресу", "Session to an address").to_string(),
                 vec![
@@ -1509,6 +1664,95 @@ impl App {
                 }
                 return;
             }
+            FormKind::KeyNew => {
+                let file = crate::paths::expand_tilde(secret(0).trim());
+                let comment = secret(1).trim().to_string();
+                let (phrase, again) = (secret(2), secret(3));
+                if *phrase != *again {
+                    return set_error(self, t!("фразы не совпадают", "the passphrases differ").into());
+                }
+                if file.exists() {
+                    return set_error(self, tf!("{} уже существует", "{} already exists", file.display()));
+                }
+                self.dialogs.pop();
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.key_jobs.push(rx);
+                self.say(tf!("создаю ключ {}…", "creating key {}…", file.display()));
+                std::thread::spawn(move || {
+                    let started = crate::daemon::now();
+                    let (key, outcome) = match crate::keys::generate(&file, &comment, &phrase) {
+                        Ok(k) => {
+                            let msg = tf!("ключ {} создан: {}", "key {} created: {}", k.name(), k.fingerprint);
+                            (
+                                k,
+                                crate::keys::Outcome {
+                                    ok: true,
+                                    message: msg,
+                                    auth: None,
+                                },
+                            )
+                        }
+                        Err(e) => (
+                            crate::keys::KeyInfo {
+                                private: Some(file),
+                                public: None,
+                                key_type: String::new(),
+                                bits: 0,
+                                fingerprint: String::new(),
+                                comment,
+                                in_agent: false,
+                                encrypted: None,
+                            },
+                            crate::keys::Outcome {
+                                ok: false,
+                                message: e,
+                                auth: None,
+                            },
+                        ),
+                    };
+                    let _ = tx.send(KeyJob {
+                        op: None,
+                        target: None,
+                        key,
+                        outcome,
+                        started,
+                        token: None,
+                    });
+                });
+                return;
+            }
+            FormKind::KeyOp(op, key) => {
+                let text = secret(0).trim().to_string();
+                let tkey = match text.parse::<TargetKey>() {
+                    Ok(k) => k,
+                    Err(e) => return set_error(self, e),
+                };
+                let target = self.library.target(&tkey).cloned().unwrap_or_else(|| Target::new(tkey));
+                self.dialogs.pop();
+                if *op == KeyOp::Revoke {
+                    let text = tf!(
+                        "Убрать ключ {} из authorized_keys на {}?\n\nЕсли это единственный способ входа, доступ пропадёт.",
+                        "Remove key {} from authorized_keys on {}?\n\nIf it is the only way in, access is lost.",
+                        key.name(),
+                        target.key
+                    );
+                    self.key_pending = Some((target, (**key).clone()));
+                    self.dialogs.push(Dialog::Ask {
+                        title: t!("Отзыв ключа", "Revoke a key").into(),
+                        text,
+                        buttons: vec![
+                            (t!("~О~тозвать", "~R~evoke"), Choice::KeyRevoke),
+                            (t!("Отмена", "Cancel"), Choice::Cancel),
+                        ],
+                        // Destructive: Enter alone does not do it.
+                        focus: 1,
+                        target: None,
+                    });
+                } else {
+                    self.start_key_job(*op, target, (**key).clone());
+                }
+                return;
+            }
             FormKind::Address => {
                 let text = secret(0).trim().to_string();
                 match text.parse::<TargetKey>() {
@@ -1565,7 +1809,12 @@ impl App {
         };
 
         let result: Result<(String, Option<Row>), String> = match &kind {
-            FormKind::Prompt(_) | FormKind::Master { .. } | FormKind::ChangeMaster | FormKind::Address => return,
+            FormKind::Prompt(_)
+            | FormKind::Master { .. }
+            | FormKind::ChangeMaster
+            | FormKind::Address
+            | FormKind::KeyNew
+            | FormKind::KeyOp(..) => return,
             FormKind::NewTarget | FormKind::EditTarget(_) => (|| {
                 let key: TargetKey = text(0).trim().parse()?;
                 let identity: Vec<String> = text(1)
@@ -1658,6 +1907,39 @@ impl App {
                 self.dismiss_dialog();
             }
             Choice::PromptYes(id) => self.answer(id, Some("yes".into()), false),
+            Choice::KeyRevoke => {
+                if let Some((target, key)) = self.key_pending.take() {
+                    self.start_key_job(KeyOp::Revoke, target, key);
+                }
+            }
+            Choice::KeyRecord { forget_password } => {
+                if let Some((target, key)) = self.key_pending.take()
+                    && let Some(path) = key.private.as_ref()
+                {
+                    let path = home_tilde(&path.to_string_lossy());
+                    let mut t = target.clone();
+                    t.identity
+                        .retain(|i| crate::paths::expand_tilde(i) != crate::paths::expand_tilde(&path));
+                    t.identity.insert(0, path.clone());
+                    match self.edit_library(|l| l.update_target(&target.key, &t)) {
+                        Ok(()) => self.say(tf!(
+                            "{}: ключ {path} записан в цель",
+                            "{}: key {path} written into the target",
+                            target.key
+                        )),
+                        Err(e) => self.alert(t!("Не удалось сохранить", "Cannot save"), &e),
+                    }
+                    if forget_password {
+                        self.daemon(
+                            Request::VaultRemove {
+                                kind: crate::vault::EntryKind::Password,
+                                name: target.key.to_string(),
+                            },
+                            false,
+                        );
+                    }
+                }
+            }
             Choice::PromptNo(id) => self.answer(id, None, false),
             Choice::VaultDelete(i) => {
                 if let Some(e) = self.vault.entries.get(i).cloned() {
@@ -2011,6 +2293,7 @@ impl App {
             KeyCode::F(3) if alt => return self.run(Cmd::CloseWindow),
             KeyCode::Char(c) if ctrl && latin(c) == 'l' => return self.run(Cmd::ReloadLibrary),
             KeyCode::Char(c) if ctrl && latin(c) == 'o' => return self.run(Cmd::SessionByAddress),
+            KeyCode::Char(c) if ctrl && latin(c) == 'k' => return self.run(Cmd::ShowKeys),
             _ => {}
         }
         let Some(top) = self.windows.last().map(|w| w.kind) else {
@@ -2022,6 +2305,7 @@ impl App {
             WinKind::Connections => self.connections_key(k),
             WinKind::Audit => self.audit_key(k),
             WinKind::Candidates => self.candidates_key(k),
+            WinKind::Keys => self.keys_key(k),
             WinKind::Library => self.library_key(k, ctrl, shift),
             WinKind::Log | WinKind::Help => {
                 let len = if top == WinKind::Log {
@@ -2284,6 +2568,190 @@ impl App {
             {
                 ed.set_text(j);
             }
+        }
+    }
+
+    /// List keys in the background (ssh-keygen per key, ssh-add).
+    fn load_keys(&mut self) {
+        if let Some(db) = &self.db {
+            self.key_usage = db.key_usage().unwrap_or_default();
+        }
+        if self.keys_rx.is_some() {
+            return;
+        }
+        let Some(home) = self.home.clone() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.keys_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::keys::list(&home.join(".ssh")));
+        });
+    }
+
+    /// Install, check or revoke in the background; ssh asks through the daemon.
+    fn start_key_job(&mut self, op: KeyOp, target: Target, key: crate::keys::KeyInfo) {
+        let asking = match &self.socket {
+            Some(sock) => match self.link.request(
+                Request::NewToken {
+                    target: target.key.to_string(),
+                },
+                true,
+            ) {
+                Ok(Response::Ok { message }) => crate::keys::Asking::Askpass(crate::askpass::env(&message, sock)),
+                _ => crate::keys::Asking::Never,
+            },
+            None => crate::keys::Asking::Never,
+        };
+        let token = match &asking {
+            crate::keys::Asking::Askpass(env) => env
+                .iter()
+                .find(|(k, _)| k == crate::askpass::TOKEN_ENV)
+                .map(|(_, v)| v.clone()),
+            _ => None,
+        };
+        let log = self.log_dir.clone().unwrap_or_else(std::env::temp_dir).join(format!(
+            "key-{}-{}.log",
+            std::process::id(),
+            self.key_jobs.len() + self.next_session as usize
+        ));
+        if let Some(d) = log.parent() {
+            let _ = crate::fsutil::ensure_private_dir(d);
+        }
+        let settings = self.settings.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.key_jobs.push(rx);
+        let what = match op {
+            KeyOp::Install => t!("устанавливаю", "installing"),
+            KeyOp::Check => t!("проверяю", "checking"),
+            KeyOp::Revoke => t!("отзываю", "revoking"),
+        };
+        self.say(tf!("{}: {what} ключ {}…", "{}: {what} key {}…", target.key, key.name()));
+        std::thread::spawn(move || {
+            let started = crate::daemon::now();
+            let outcome = match op {
+                KeyOp::Install => crate::keys::install(&target, &settings, &asking, &log, &key),
+                KeyOp::Check => crate::keys::verify(&target, &settings, &asking, &log, &key),
+                KeyOp::Revoke => crate::keys::revoke(&target, &settings, &asking, &log, &key),
+            };
+            let _ = tx.send(KeyJob {
+                op: Some(op),
+                target: Some(target),
+                key,
+                outcome,
+                started,
+                token,
+            });
+        });
+    }
+
+    fn key_job_done(&mut self, job: KeyJob) {
+        self.dirty = true;
+        if let Some(token) = &job.token {
+            let _ = self.link.request(Request::DropToken { token: token.clone() }, false);
+        }
+        if let (Some(op), Some(target), Some(db)) = (job.op, &job.target, &self.db) {
+            crate::keys::journal(db, &target.key, op.journal_kind(), job.started, &job.outcome);
+        }
+        if !job.outcome.ok {
+            self.say(tf!("ОШИБКА: {}", "ERROR: {}", job.outcome.message));
+            self.load_keys();
+            return;
+        }
+        self.say(job.outcome.message.clone());
+        self.load_keys();
+        // A key that works: offer to make it the target's key.
+        if job.op == Some(KeyOp::Check)
+            && let Some(target) = job.target
+            && job.key.private.is_some()
+            && self.library.target(&target.key).is_some()
+        {
+            let has_password = self
+                .vault
+                .entries
+                .iter()
+                .any(|e| e.kind == crate::vault::EntryKind::Password && e.name == target.key.to_string());
+            let mut buttons = vec![(
+                t!("~З~аписать", "~W~rite"),
+                Choice::KeyRecord { forget_password: false },
+            )];
+            if has_password {
+                buttons.push((
+                    t!("Записать и ~у~далить пароль", "Write and ~f~orget the password"),
+                    Choice::KeyRecord { forget_password: true },
+                ));
+            }
+            buttons.push((t!("Не надо", "No"), Choice::Cancel));
+            let text = if has_password {
+                tf!(
+                    "Ключ {} подходит к {}.\nЗаписать его в цель (identity)? Пароль этой цели лежит в хранилище — он больше не нужен.",
+                    "Key {} works on {}.\nWrite it into the target (identity)? The target's password is in the vault — it is not needed any more.",
+                    job.key.name(),
+                    target.key
+                )
+            } else {
+                tf!(
+                    "Ключ {} подходит к {}.\nЗаписать его в цель (identity)?",
+                    "Key {} works on {}.\nWrite it into the target (identity)?",
+                    job.key.name(),
+                    target.key
+                )
+            };
+            self.key_pending = Some((target, job.key));
+            self.dialogs.push(Dialog::Ask {
+                title: t!("Ключ подходит", "The key works").into(),
+                text,
+                buttons,
+                focus: 0,
+                target: None,
+            });
+        }
+    }
+
+    /// Targets where a key got in, from the journal.
+    fn key_targets(&self, fp: &str) -> Vec<&(String, String, i64, i64)> {
+        self.key_usage.iter().filter(|u| u.0 == fp).collect()
+    }
+
+    fn keys_key(&mut self, k: KeyEvent) {
+        let n = self.keys.len();
+        let w = self.windows.last_mut().expect("keys on top");
+        let sel = w.sel.min(n.saturating_sub(1));
+        let key = self.keys.get(sel).cloned();
+        let file_key = |app: &mut Self| -> Option<crate::keys::KeyInfo> {
+            match &key {
+                Some(k) if k.public.is_some() => Some(k.clone()),
+                Some(_) => {
+                    app.say(t!(
+                        "ключ только в agent: нужен файл ключа (.pub рядом с закрытым)",
+                        "agent-only key: a key file is needed (.pub next to the private one)"
+                    ));
+                    None
+                }
+                None => None,
+            }
+        };
+        match k.code {
+            KeyCode::Up => w.sel = sel.saturating_sub(1),
+            KeyCode::Down => w.sel = (sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Home => w.sel = 0,
+            KeyCode::End => w.sel = n.saturating_sub(1),
+            KeyCode::F(7) => self.open_form(FormKind::KeyNew),
+            KeyCode::Enter | KeyCode::Insert => {
+                if let Some(key) = file_key(self) {
+                    self.open_form(FormKind::KeyOp(KeyOp::Install, Box::new(key)));
+                }
+            }
+            KeyCode::F(3) => {
+                if let Some(key) = file_key(self) {
+                    self.open_form(FormKind::KeyOp(KeyOp::Check, Box::new(key)));
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(key) = file_key(self) {
+                    self.open_form(FormKind::KeyOp(KeyOp::Revoke, Box::new(key)));
+                }
+            }
+            KeyCode::Char('r') | KeyCode::Char('к') if k.modifiers.contains(KeyModifiers::CONTROL) => self.load_keys(),
+            _ => {}
         }
     }
 
@@ -2947,6 +3415,13 @@ impl App {
                 t!("~Alt+3~ Соединения", "~Alt+3~ Connections"),
                 t!("~Esc~ Закрыть", "~Esc~ Close"),
             ],
+            (None, Some(WinKind::Keys)) => &[
+                t!("~F7~ Создать", "~F7~ New"),
+                t!("~Enter~ Установить", "~Enter~ Install"),
+                t!("~F3~ Проверить", "~F3~ Check"),
+                t!("~Del~ Отозвать", "~Del~ Revoke"),
+                t!("~Esc~ Закрыть", "~Esc~ Close"),
+            ],
             (None, Some(WinKind::Candidates)) => &[
                 t!("~Enter~ В библиотеку", "~Enter~ To library"),
                 t!("~Del~ Скрыть", "~Del~ Hide"),
@@ -3163,6 +3638,145 @@ impl App {
                         pal::DIM,
                     );
                 }
+            }
+            WinKind::Keys => {
+                let flex = (inner.width as usize).saturating_sub(2 + 8 + 14 + 22 + 4);
+                let wn = flex * 40 / 100;
+                let wc = flex.saturating_sub(wn);
+                let row_text = |a: &str, b: &str, c: &str, d: &str, e: &str| {
+                    format!("{} {:<8} {} {} {}", pad(a, wn), b, pad(c, 14), pad(d, wc), pad(e, 22))
+                };
+                let head = row_text(
+                    t!("Ключ", "Key"),
+                    t!("Тип", "Type"),
+                    t!("Отпечаток", "Fingerprint"),
+                    t!("Комментарий", "Comment"),
+                    t!("Где пускал", "Got in to"),
+                );
+                tv::text(
+                    buf,
+                    inner.x + 1,
+                    inner.y,
+                    &head,
+                    inner.width.saturating_sub(2),
+                    pal::WIN,
+                );
+                let list_h = inner.height.saturating_sub(6) as usize;
+                let sel = w.sel.min(self.keys.len().saturating_sub(1));
+                if self.keys.is_empty() {
+                    let note = if self.keys_rx.is_some() {
+                        t!("Читаю ~/.ssh и agent…", "Reading ~/.ssh and the agent…")
+                    } else {
+                        t!("Ключей нет. F7 — создать.", "No keys. F7 creates one.")
+                    };
+                    tv::text(
+                        buf,
+                        inner.x + 1,
+                        inner.y + 2,
+                        note,
+                        inner.width.saturating_sub(2),
+                        pal::WIN_TEXT,
+                    );
+                }
+                let start = sel.saturating_sub(list_h.saturating_sub(1));
+                for (i, key) in self.keys.iter().enumerate().skip(start).take(list_h) {
+                    let y = inner.y + 1 + (i - start) as u16;
+                    let fp = key.fingerprint.trim_start_matches("SHA256:");
+                    let fp: String = fp.chars().take(12).collect();
+                    let targets = self.key_targets(&key.fingerprint);
+                    let used = match targets.len() {
+                        0 => String::new(),
+                        1 => targets[0].1.clone(),
+                        n => tf!("{} и ещё {}", "{} and {} more", targets[0].1, n - 1),
+                    };
+                    let mut name = key.name();
+                    if key.in_agent {
+                        name.push_str(" ⚷");
+                    }
+                    let line = row_text(&name, &key.key_type, &fp, &key.comment, &used);
+                    let st = if i == sel {
+                        if active { pal::LIST_SEL } else { pal::LIST_SEL_OFF }
+                    } else if key.public.is_none() {
+                        pal::DIM
+                    } else {
+                        pal::WIN_TEXT
+                    };
+                    tv::fill(buf, Rect::new(inner.x, y, inner.width, 1), " ", st);
+                    tv::text(buf, inner.x + 1, y, &line, inner.width.saturating_sub(2), st);
+                }
+                let y = inner.bottom().saturating_sub(5);
+                tv::fill(buf, Rect::new(inner.x, y, inner.width, 1), "─", pal::WIN_FRAME_OFF);
+                if let Some(key) = self.keys.get(sel) {
+                    let path = key
+                        .private
+                        .as_ref()
+                        .map(|p| home_tilde(&p.to_string_lossy()))
+                        .unwrap_or_else(|| t!("только в agent", "agent only").into());
+                    let phrase = match key.encrypted {
+                        Some(true) => t!("с парольной фразой", "with a passphrase"),
+                        Some(false) => t!("без парольной фразы", "no passphrase"),
+                        None => "",
+                    };
+                    let agent = if key.in_agent {
+                        t!("в agent", "in the agent")
+                    } else {
+                        ""
+                    };
+                    let l1 = [path.as_str(), phrase, agent]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    tv::text(
+                        buf,
+                        inner.x + 1,
+                        y + 1,
+                        &l1,
+                        inner.width.saturating_sub(2),
+                        pal::WIN_TEXT,
+                    );
+                    tv::text(
+                        buf,
+                        inner.x + 1,
+                        y + 2,
+                        &key.fingerprint,
+                        inner.width.saturating_sub(2),
+                        pal::DIM,
+                    );
+                    let used: Vec<String> = self
+                        .key_targets(&key.fingerprint)
+                        .iter()
+                        .map(|(_, t, n, last)| tf!("{t} ({n}, {})", "{t} ({n}, {})", fmt_unix(*last)))
+                        .collect();
+                    let l3 = if used.is_empty() {
+                        t!(
+                            "По журналу этот ключ ещё никуда не пускал.",
+                            "By the journal this key has not got in anywhere yet."
+                        )
+                        .to_string()
+                    } else {
+                        tf!("Пускал: {}", "Got in to: {}", used.join(", "))
+                    };
+                    tv::text(
+                        buf,
+                        inner.x + 1,
+                        y + 3,
+                        &l3,
+                        inner.width.saturating_sub(2),
+                        pal::WIN_TEXT,
+                    );
+                }
+                tv::text(
+                    buf,
+                    inner.x + 1,
+                    y + 4,
+                    t!(
+                        "F7 — создать, Enter — установить на цель, F3 — проверить, Del — отозвать. ⚷ — в agent.",
+                        "F7 creates, Enter installs on a target, F3 checks, Del revokes. ⚷ is in the agent."
+                    ),
+                    inner.width.saturating_sub(2),
+                    pal::DIM,
+                );
             }
             WinKind::Candidates => {
                 let rows = self.visible_candidates();
@@ -3960,6 +4574,14 @@ impl App {
         })
     }
     #[cfg(test)]
+    pub(crate) fn wait_keys(&mut self) {
+        let t0 = Instant::now();
+        while (self.keys_rx.is_some() || !self.key_jobs.is_empty()) && t0.elapsed() < Duration::from_secs(20) {
+            self.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(test)]
     pub(crate) fn db_ref(&self) -> Option<&Db> {
         self.db.as_ref()
     }
@@ -3987,6 +4609,14 @@ impl App {
     #[cfg(test)]
     pub(crate) fn library(&self) -> &Library {
         &self.library
+    }
+}
+
+/// `/home/u/.ssh/x` → `~/.ssh/x`.
+fn home_tilde(p: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(h) if !h.is_empty() && p.starts_with(&format!("{h}/")) => format!("~{}", &p[h.len()..]),
+        _ => p.to_string(),
     }
 }
 
@@ -4269,6 +4899,12 @@ pub fn help_text() -> &'static str {
   сессий по адресу (Ctrl+O), которых нет в библиотеке. Enter — в
   библиотеку, Del — скрыть навсегда, Space — пока не встретится снова.
 
+~Ключи SSH~ (Ctrl+K)
+  Ключи из ~/.ssh и agent и цели, куда каждый пускал (по журналу).
+  F7 — создать ed25519, Enter — установить на цель (как ssh-copy-id),
+  F3 — проверить вход одним ключом (после удачи можно записать его в
+  цель и удалить её пароль из хранилища), Del — отозвать с цели.
+
 ~Пароли~
   Если ключ не подошёл, ssh спросит пароль — окно поверх всего.
   «Запомнить» кладёт пароль или фразу ключа в хранилище (age,
@@ -4331,6 +4967,13 @@ Shift + мышь — выделение средствами терминала.
   Addresses from shell history, ~/.ssh/config, ssh/scp/rsync processes
   and sessions to an address (Ctrl+O) that are not in the library.
   Enter adds one, Del hides it for good, Space until it is used again.
+
+~SSH keys~ (Ctrl+K)
+  Keys in ~/.ssh and the agent, and the targets each got in to (by
+  the journal). F7 creates an ed25519 key, Enter installs it on a
+  target (like ssh-copy-id), F3 checks a login with that key alone
+  (then it can be written into the target and the target's password
+  dropped from the vault), Del revokes it from a target.
 
 ~Passwords~
   When no key works, ssh asks for a password in a window on top.
