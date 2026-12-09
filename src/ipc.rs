@@ -258,7 +258,7 @@ pub fn connect_or_spawn(
     if !autostart {
         return Ok(None);
     }
-    let exe = std::env::current_exe()?;
+    let exe = crate::askpass::self_exe()?;
     crate::fsutil::ensure_private_dir(&paths.state_dir)?;
     let log_path = paths.state_dir.join("daemon.log");
     let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;

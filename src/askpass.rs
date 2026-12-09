@@ -88,9 +88,22 @@ pub fn new_token() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// The program to run again (the daemon, askpass for ssh). Inside an AppImage it is the
+/// AppImage file: its mount goes away when the TUI that mounted it exits, the daemon stays.
+pub fn self_exe() -> std::io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    if let (Some(image), Some(dir)) = (std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR")) {
+        let image = std::path::PathBuf::from(image);
+        if exe.starts_with(&dir) && image.is_file() {
+            return Ok(image);
+        }
+    }
+    Ok(exe)
+}
+
 /// Environment for an ssh whose prompts go to Scomber.
 pub fn env(token: &str, socket: &Path) -> Vec<(String, String)> {
-    let exe = std::env::current_exe()
+    let exe = self_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "scomber".into());
     vec![

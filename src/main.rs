@@ -107,7 +107,8 @@ pub fn cli_command() -> clap::Command {
     localize(Cli::command())
 }
 
-/// `dir/man/man1/*.1` (English), `dir/man/ru/man1/*.1`, `dir/completions/{scomber.bash,_scomber,scomber.fish}`.
+/// `dir/man/man1/*.1` (English), `dir/man/ru/man1/*.1`, `dir/completions/{scomber.bash,_scomber,scomber.fish}`,
+/// and `dir/scomber.{svg,desktop,service}`: everything an install needs besides the binary.
 fn generate(dir: &std::path::Path) -> anyhow::Result<()> {
     use scomber::i18n::{self, Lang};
     for (lang, sub) in [(Lang::En, "man/man1"), (Lang::Ru, "man/ru/man1")] {
@@ -146,6 +147,13 @@ fn generate(dir: &std::path::Path) -> anyhow::Result<()> {
         clap_mangen::generate_to(root, &out)?;
     }
     i18n::set(Lang::En);
+    for (name, text) in [
+        ("scomber.svg", include_str!("../packaging/scomber.svg")),
+        ("scomber.desktop", include_str!("../packaging/scomber.desktop")),
+        ("scomber.service", include_str!("../packaging/systemd/scomber.service")),
+    ] {
+        std::fs::write(dir.join(name), text)?;
+    }
     let out = dir.join("completions");
     std::fs::create_dir_all(&out)?;
     for shell in [

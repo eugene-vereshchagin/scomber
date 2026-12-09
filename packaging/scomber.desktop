@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Scomber
+GenericName=SSH manager
+GenericName[ru]=Менеджер SSH
+Comment=SSH targets, tunnels and sessions (TUI)
+Comment[ru]=SSH-цели, туннели и сессии (TUI)
+Exec=scomber
+Icon=scomber
+Terminal=true
+Categories=Network;RemoteAccess;System;
+Keywords=ssh;tunnel;askpass;terminal;

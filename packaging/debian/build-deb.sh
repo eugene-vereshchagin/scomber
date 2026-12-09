@@ -5,6 +5,8 @@ cd "$(dirname "$0")/../.."
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 arch=$(dpkg --print-architecture)
 root=target/deb/scomber
+# STATIC=1 (dist.sh): the binary needs no libraries at all.
+if [ "${STATIC:-0}" = 1 ]; then depends="openssh-client"; else depends="libc6, libgcc-s1, openssh-client"; fi
 rm -rf target/deb
 packaging/build.sh "$root"
 # Debian keeps zsh completions here too; ensure the doc dir has a changelog.
@@ -33,7 +35,7 @@ Version: $version
 Architecture: $arch
 Maintainer: Scomber packagers <scomber@localhost>
 Installed-Size: $size
-Depends: libc6, libgcc-s1, openssh-client
+Depends: $depends
 Recommends: wl-clipboard | xclip
 Suggests: age
 Section: net
@@ -53,6 +55,6 @@ if [ "$1" = configure ] && command -v systemctl >/dev/null 2>&1; then
 fi
 POST
 chmod 755 "$root/DEBIAN/postinst"
-out="target/scomber_${version}_${arch}.deb"
+out="${DEB_OUT:-target/scomber_${version}_${arch}.deb}"
 dpkg-deb --root-owner-group -Zxz --build "$root" "$out"
 echo "$out"

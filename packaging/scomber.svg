@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Scomber: a mackerel on a Turbo Vision blue window -->
+  <rect x="8" y="8" width="240" height="240" rx="28" fill="#0000aa"/>
+  <rect x="20" y="20" width="216" height="216" rx="18" fill="none" stroke="#55ffff" stroke-width="6"/>
+  <g transform="translate(128 132)">
+    <path d="M-92 0 C-60 -42 30 -50 70 -8 L104 -36 L96 0 L104 36 L70 8 C30 50 -60 42 -92 0 Z" fill="#55ffff"/>
+    <path d="M-92 0 C-60 -42 30 -50 70 -8 L70 0 L-92 0 Z" fill="#00aaaa"/>
+    <path d="M-40 -26 L-30 -6 M-18 -32 L-8 -8 M4 -34 L14 -8 M26 -30 L36 -8 M46 -22 L54 -6" stroke="#0000aa" stroke-width="6" stroke-linecap="round" fill="none"/>
+    <circle cx="-66" cy="-6" r="7" fill="#ffff55"/>
+    <circle cx="-66" cy="-6" r="3" fill="#000000"/>
+    <path d="M-20 22 L-4 40 L8 20" fill="#ffff55"/>
+  </g>
+</svg>

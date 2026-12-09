@@ -47,3 +47,15 @@ tempfile = "3.27"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# scrypt (the vault) is unusably slow unoptimised: keep debug builds and tests fast.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.chacha20poly1305]
+opt-level = 3

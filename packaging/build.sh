@@ -1,15 +1,27 @@
 #!/bin/sh
 # Build the release binary and stage an install tree:
 #   packaging/build.sh [DESTDIR]       (default: target/stage)
-# Layout: usr/bin, usr/lib/systemd/user, usr/share/{man,bash-completion,zsh,fish,doc,licenses}.
+# Layout: usr/bin, usr/share/applications, icons, usr/lib/systemd/user, usr/share/{man,bash-completion,zsh,fish,doc,licenses}.
 set -eu
 cd "$(dirname "$0")/.."
 dest=${1:-target/stage}
-cargo build --release --locked --bin scomber
+# STATIC=1: a static musl binary (zig cc as the C compiler, see musl-cc.sh).
+if [ "${STATIC:-0}" = 1 ]; then
+    t=x86_64-unknown-linux-musl
+    CC_x86_64_unknown_linux_musl=$PWD/packaging/musl-cc.sh \
+    AR_x86_64_unknown_linux_musl=$PWD/packaging/musl-ar.sh \
+        cargo build --release --locked --bin scomber --target $t
+    bin=target/$t/release/scomber
+else
+    cargo build --release --locked --bin scomber
+    bin=target/release/scomber
+fi
 gen=target/generated
 rm -rf "$gen"
-target/release/scomber __generate "$gen"
-install -Dm755 target/release/scomber "$dest/usr/bin/scomber"
+"$bin" __generate "$gen"
+install -Dm755 "$bin" "$dest/usr/bin/scomber"
+install -Dm644 packaging/scomber.desktop "$dest/usr/share/applications/scomber.desktop"
+install -Dm644 packaging/scomber.svg "$dest/usr/share/icons/hicolor/scalable/apps/scomber.svg"
 install -Dm644 packaging/systemd/scomber.service "$dest/usr/lib/systemd/user/scomber.service"
 for f in "$gen"/man/man1/*.1; do
     install -Dm644 "$f" "$dest/usr/share/man/man1/$(basename "$f")"
