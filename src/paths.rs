@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 /// production and from a temporary directory in tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
+    /// The user's home: shell history and ~/.ssh live there.
+    pub home: PathBuf,
     /// `~/.config/scomber`: library.toml, settings.toml (edited by the user).
     pub config_dir: PathBuf,
     /// `~/.local/share/scomber`: vault.age.
@@ -47,6 +49,7 @@ impl Paths {
             None => state_dir.join("run"),
         };
         Ok(Self {
+            home: home.clone(),
             config_dir: xdg("XDG_CONFIG_HOME", ".config").join(APP),
             data_dir: xdg("XDG_DATA_HOME", ".local/share").join(APP),
             state_dir,
@@ -57,6 +60,7 @@ impl Paths {
     /// Every directory under one root; for tests.
     pub fn under(root: &Path) -> Self {
         Self {
+            home: root.to_path_buf(),
             config_dir: root.join("config"),
             data_dir: root.join("data"),
             state_dir: root.join("state"),

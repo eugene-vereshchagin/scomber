@@ -46,6 +46,16 @@ fn leave(kitty: bool) {
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
 }
 
+/// A date for listings: "09.12.26 15:31".
+pub fn fmt_date(t: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(t, 0)
+        .single()
+        .map(|d| d.format("%d.%m.%y %H:%M").to_string())
+        .unwrap_or_else(|| "?".into())
+}
+
 pub fn run(paths: Paths, library: PathBuf) -> anyhow::Result<()> {
     let settings = Settings::load(&paths.settings_file())?;
     let db = Db::open(&paths.database_file()).ok();
@@ -60,6 +70,8 @@ pub fn run(paths: Paths, library: PathBuf) -> anyhow::Result<()> {
     app.settings = settings;
     app.log_dir = Some(log_dir);
     app.socket = Some(socket);
+    // Addresses not in the library yet: looked for in the background.
+    app.scan_candidates();
 
     let mut terminal = ratatui::init();
     let kitty = terminal::supports_keyboard_enhancement().unwrap_or(false);

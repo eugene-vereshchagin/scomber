@@ -79,15 +79,24 @@ pub fn parse_ssh(args: &[String]) -> Option<Parsed> {
     let mut tunnel = false;
     let mut no_command = false;
     let mut control = false;
+    let mut destination: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
         if a == "--" {
-            i += 1;
+            if destination.is_none() {
+                destination = args.get(i + 1).cloned();
+            }
             break;
         }
         if !a.starts_with('-') || a.len() < 2 {
-            break;
+            // Like OpenSSH: options may follow the destination; the next word after it is the command.
+            if destination.is_some() {
+                break;
+            }
+            destination = Some(a.clone());
+            i += 1;
+            continue;
         }
         // Flags may be bundled: -NT, -fNL 8080:…, -p2222.
         let chars: Vec<char> = a[1..].chars().collect();
@@ -123,7 +132,7 @@ pub fn parse_ssh(args: &[String]) -> Option<Parsed> {
         }
         i += 1;
     }
-    let destination = args.get(i)?.clone();
+    let destination = destination?;
     let kind = if tunnel || no_command {
         Kind::Tunnel
     } else {
@@ -180,8 +189,23 @@ pub fn parse_copy(kind: Kind, args: &[String]) -> Option<Parsed> {
                 }
             }
             Kind::Rsync | Kind::Sshfs => {
-                if a == "-e" || a == "--rsh" {
+                let rsh = if a == "-e" || a == "--rsh" {
                     i += 1;
+                    args.get(i).cloned()
+                } else {
+                    a.strip_prefix("--rsh=").map(String::from)
+                };
+                if let Some(rsh) = rsh {
+                    // -e "ssh -p 2200 -i key": the options count for the address.
+                    let words: Vec<String> = rsh.split_whitespace().map(String::from).collect();
+                    if words.first().is_some_and(|w| w.rsplit('/').next() == Some("ssh")) {
+                        let mut opts = words[1..].to_vec();
+                        opts.push("x".into());
+                        if let Some(p) = parse_ssh(&opts) {
+                            identity.extend(p.identity);
+                            resolve.extend(p.resolve_args);
+                        }
+                    }
                 } else if a == "-p" && kind == Kind::Sshfs {
                     i += 1;
                     if let Some(v) = args.get(i) {
@@ -480,6 +504,16 @@ mod tests {
         assert_eq!(p.resolve_args, v("-p 2222 -o User=bob"));
         assert!(parse_ssh(&v("-O check gw")).unwrap().control);
         assert!(parse_ssh(&v("-N")).is_none());
+        // OpenSSH takes options after the destination too; then comes the command.
+        let p = parse_ssh(&v("ops@db -p 2200 -i /k/ops uptime -x")).unwrap();
+        assert_eq!(
+            (p.destination.as_str(), p.resolve_args.clone()),
+            ("ops@db", v("-p 2200 -i /k/ops"))
+        );
+        assert_eq!(
+            parse_ssh(&v("-- host -p 1")).unwrap().resolve_args,
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -489,6 +523,13 @@ mod tests {
         assert_eq!(p.resolve_args, v("-p 2200 -i /k/x"));
         let p = parse_copy(Kind::Rsync, &v("-avz -e ssh ./dir backup@nas:/srv/b")).unwrap();
         assert_eq!(p.destination, "backup@nas");
+        let mut a = v("-av -e");
+        a.extend(["ssh -p 2200 -i /k/b".to_string(), "./d".into(), "u@h:/x".into()]);
+        let p = parse_copy(Kind::Rsync, &a).unwrap();
+        assert_eq!(
+            (p.resolve_args.clone(), p.identity.clone()),
+            (v("-p 2200 -i /k/b"), v("/k/b"))
+        );
         assert!(parse_copy(Kind::Rsync, &v("-av ./a ./b")).is_none());
         let p = parse_copy(Kind::Sftp, &v("-P 22 u@h:/dir")).unwrap();
         assert_eq!(p.destination, "u@h");

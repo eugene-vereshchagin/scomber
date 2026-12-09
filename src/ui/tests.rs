@@ -790,20 +790,141 @@ fn english_interface() {
     crate::i18n::with(crate::i18n::Lang::En, || {
         let mut t = T::new();
         let s = t.draw();
-        assert!(s.lines().next().unwrap().contains("File  Targets  Tunnels  Windows  Help"), "{s}");
-        assert!(s.contains(" Library ") && s.contains("Target / tunnel") && s.contains("F1 Help"), "{s}");
+        assert!(
+            s.lines()
+                .next()
+                .unwrap()
+                .contains("File  Targets  Tunnels  Windows  Help"),
+            "{s}"
+        );
+        assert!(
+            s.contains(" Library ") && s.contains("Target / tunnel") && s.contains("F1 Help"),
+            "{s}"
+        );
         t.mods(KeyCode::Char('f'), KeyModifiers::ALT);
         let s = t.draw();
         assert!(s.contains("Reload library") && s.contains("Password vault…"), "{s}");
         t.key(KeyCode::Esc);
         // Alt + the key that is F in the Russian layout.
         t.mods(KeyCode::Char('а'), KeyModifiers::ALT);
-        assert!(t.draw().contains("Reload library"), "Russian layout opens the same menu");
+        assert!(
+            t.draw().contains("Reload library"),
+            "Russian layout opens the same menu"
+        );
         t.key(KeyCode::Esc).key(KeyCode::F(1));
         let s = t.draw();
         assert!(s.contains(" Keys ") && s.contains("choose a target or tunnel"), "{s}");
         t.key(KeyCode::Esc).key(KeyCode::F(7));
         assert_eq!(t.app.top_dialog_title().as_deref(), Some("New target"));
-        assert!(t.draw().contains("Target — user@host or user@host:port"), "{}", t.draw());
+        assert!(
+            t.draw().contains("Target — user@host or user@host:port"),
+            "{}",
+            t.draw()
+        );
     });
+}
+
+// ---- candidates (phase 6) ----
+
+#[test]
+fn candidates_from_history_config_and_journal() {
+    let home = tempfile::tempdir().unwrap();
+    let ssh = crate::candidates::tests::fake_ssh_g(home.path());
+    fs::write(
+        home.path().join(".bash_history"),
+        "#1765000000\nssh -J gw ops@db -i /k/ops\nssh root@lab\nssh git@github.com\nsudo rsync -a x backup@nas:/b\n",
+    )
+    .unwrap();
+    fs::create_dir(home.path().join(".ssh")).unwrap();
+    fs::write(
+        home.path().join(".ssh/config"),
+        "Host build\n  HostName build.lan\nHost *\n",
+    )
+    .unwrap();
+    let db = crate::db::Db::open_in_memory().unwrap();
+    db.candidate_seen("deploy@ci:2222", "process", 1_765_000_100).unwrap();
+    let mut t = T::new();
+    t.app.set_db(db);
+    t.app.set_home(home.path(), ssh.to_str().unwrap());
+    t.mods(KeyCode::Char('5'), KeyModifiers::ALT);
+    t.app.wait_candidates();
+    let s = t.draw();
+    assert!(s.contains(" Кандидаты "), "{s}");
+    // root@lab is in the library, git@ is a git remote: neither is suggested.
+    assert!(
+        !s.contains("root@lab") || !s.lines().any(|l| l.contains("root@lab") && l.contains("история")),
+        "{s}"
+    );
+    assert!(!s.contains("git@github.com"), "{s}");
+    let order: Vec<usize> = ["deploy@ci:2222", "ops@db", "backup@nas", "me@build"]
+        .iter()
+        .map(|k| s.find(k).unwrap_or_else(|| panic!("{k} missing:\n{s}")))
+        .collect();
+    assert!(order[0] < order[1], "newest first: {s}");
+    assert!(
+        s.contains("процессы") && s.contains("история shell") && s.contains("~/.ssh/config"),
+        "{s}"
+    );
+
+    // Space: not now; Del: for good; F3 shows them again.
+    // A candidate row has its sources column; the journal may mention the address too.
+    let listed = |s: &str, key: &str| {
+        s.lines()
+            .any(|l| l.contains(key) && (l.contains("процессы") || l.contains("история")))
+    };
+    t.key(KeyCode::Char(' '));
+    assert!(!listed(&t.draw(), "deploy@ci:2222"), "snoozed");
+    t.key(KeyCode::Delete);
+    assert!(!listed(&t.draw(), "ops@db"), "hidden");
+    t.key(KeyCode::F(3));
+    let s = t.draw();
+    assert!(s.contains("deploy@ci:2222 ×") && s.contains("ops@db ×"), "{s}");
+    t.key(KeyCode::F(3));
+
+    // A new scan keeps the marks (they are in the database).
+    t.mods(KeyCode::Char('5'), KeyModifiers::ALT);
+    t.app.wait_candidates();
+    let s = t.draw();
+    assert!(!listed(&s, "ops@db") && listed(&s, "backup@nas"), "{s}");
+
+    // Enter: the new-target form with what ssh was given.
+    // The details pane follows the selection: walk down to ops@db.
+    t.key(KeyCode::F(3)).key(KeyCode::Home);
+    for _ in 0..10 {
+        if t.draw().contains("ssh -J gw ops@db -i /k/ops") {
+            break;
+        }
+        t.key(KeyCode::Down);
+    }
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.top_dialog_title().as_deref(), Some("Новая цель"));
+    let s = t.draw();
+    assert!(s.contains("ops@db") && s.contains("/k/ops") && s.contains("gw"), "{s}");
+}
+
+#[test]
+fn session_to_an_address_is_remembered_as_candidate() {
+    let mut t = T::new();
+    let db = crate::db::Db::open_in_memory().unwrap();
+    t.app.set_db(db);
+    t.mods(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    assert_eq!(t.app.top_dialog_title().as_deref(), Some("Сессия по адресу"));
+    t.typed("not an address").key(KeyCode::F(2));
+    assert!(t.draw().contains("ожидается user@host"), "{}", t.draw());
+    t.mods(KeyCode::Char('a'), KeyModifiers::CONTROL)
+        .typed("guest@nowhere.invalid")
+        .key(KeyCode::F(2));
+    assert!(t.app.top_dialog_title().is_none(), "form closed");
+    assert!(
+        t.draw().contains("guest@nowhere.invalid"),
+        "session window opened: {}",
+        t.draw()
+    );
+    let stored = t.app.db_ref().unwrap().candidates_stored().unwrap();
+    assert!(
+        stored
+            .iter()
+            .any(|(k, s, ..)| k.contains("nowhere.invalid") && s == &[crate::candidates::Source::Scomber]),
+        "{stored:?}"
+    );
 }

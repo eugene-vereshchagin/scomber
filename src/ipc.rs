@@ -218,6 +218,11 @@ impl Client {
         })
     }
 
+    /// Change how long a read may wait (`None`: no limit).
+    pub fn set_read_timeout(&mut self, read: Option<Duration>) {
+        let _ = self.writer.set_read_timeout(read);
+    }
+
     pub fn request(&mut self, req: &Request) -> anyhow::Result<Response> {
         let mut line = serde_json::to_string(req)?;
         line.push('\n');

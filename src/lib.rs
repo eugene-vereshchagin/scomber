@@ -4,6 +4,7 @@
 pub mod i18n;
 
 pub mod askpass;
+pub mod candidates;
 pub mod daemon;
 pub mod db;
 pub mod fsutil;

@@ -503,9 +503,26 @@ fn subscriber(env: &Env) -> Client {
 
 fn next_prompt(c: &mut Client) -> PromptRequest {
     loop {
-        match c.read_response().unwrap() {
-            Response::Event(Event::Prompt(p)) => return p,
-            _ => continue,
+        match c.read_response() {
+            Ok(Response::Event(Event::Prompt(p))) => return p,
+            Ok(_) => continue,
+            Err(e) => panic!("no prompt: {e}"),
+        }
+    }
+}
+
+/// Like next_prompt, but a missing prompt fails in 10 s with the daemon's view.
+fn expect_prompt(env: &Env, c: &mut Client) -> PromptRequest {
+    c.set_read_timeout(Some(Duration::from_secs(10)));
+    loop {
+        match c.read_response() {
+            Ok(Response::Event(Event::Prompt(p))) => return p,
+            Ok(_) => continue,
+            Err(e) => panic!(
+                "no prompt: {e}\nstatus: {:#?}\nlog:\n{}",
+                env.status().tunnels,
+                env.daemon_log()
+            ),
         }
     }
 }
@@ -638,7 +655,7 @@ fn unknown_host_key_needs_a_decision() {
     env.ok(Request::Up {
         selector: port.to_string(),
     });
-    let p = next_prompt(&mut tui);
+    let p = expect_prompt(&env, &mut tui);
     assert!(
         matches!(&p.prompt, Prompt::HostKey { fingerprint: Some(f), .. } if f == "SHA256:FAKEhostkeyFAKEhostkey"),
         "{p:?}"
@@ -655,7 +672,7 @@ fn unknown_host_key_needs_a_decision() {
     env.ok(Request::Up {
         selector: port.to_string(),
     });
-    let p = next_prompt(&mut tui);
+    let p = expect_prompt(&env, &mut tui);
     env.ok(Request::Answer {
         id: p.id,
         value: Some("yes".into()),

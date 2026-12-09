@@ -58,6 +58,8 @@ pub enum Cmd {
     LockVault,
     ShowConnections,
     ShowAudit,
+    ShowCandidates,
+    SessionByAddress,
     OpenSession,
     SessionFullTerminal,
     SessionNewWindow,
@@ -130,6 +132,11 @@ static MENUS: &[Menu] = &[
                 "Shift+F8",
                 Cmd::SessionNewWindow,
             ),
+            item(
+                tx!("Сессия по ~а~дресу…", "Session to an ~a~ddress…"),
+                "Ctrl+O",
+                Cmd::SessionByAddress,
+            ),
             SEP,
             item(
                 tx!("~К~опировать user@host", "~C~opy user@host"),
@@ -163,6 +170,7 @@ static MENUS: &[Menu] = &[
             item(tx!("~Ж~урнал", "~J~ournal"), "Alt+2", Cmd::ShowLog),
             item(tx!("С~о~единения", "~C~onnections"), "Alt+3", Cmd::ShowConnections),
             item(tx!("~Р~евизия", "~A~udit"), "Alt+4", Cmd::ShowAudit),
+            item(tx!("~К~андидаты", "Can~d~idates"), "Alt+5", Cmd::ShowCandidates),
             SEP,
             item(tx!("~С~ледующее", "~N~ext"), "F6", Cmd::NextWindow),
             item(tx!("Разверну~т~ь", "~Z~oom"), "F5", Cmd::Zoom),
@@ -194,6 +202,7 @@ pub enum WinKind {
     Vault,
     Connections,
     Audit,
+    Candidates,
     /// An interactive session, by `Session::id`.
     Session(u32),
 }
@@ -217,8 +226,9 @@ impl Window {
             WinKind::Log => Some(2),
             WinKind::Connections => Some(3),
             WinKind::Audit => Some(4),
+            WinKind::Candidates => Some(5),
             WinKind::Help | WinKind::Vault => None,
-            WinKind::Session(id) => (id + 4 <= 9).then_some((id + 4) as u8),
+            WinKind::Session(id) => (id + 5 <= 9).then_some((id + 5) as u8),
         }
     }
     fn title(&self) -> &'static str {
@@ -229,6 +239,7 @@ impl Window {
             WinKind::Vault => t!("Хранилище паролей", "Password vault"),
             WinKind::Connections => t!("Соединения", "Connections"),
             WinKind::Audit => t!("Ревизия", "Audit"),
+            WinKind::Candidates => t!("Кандидаты", "Candidates"),
             WinKind::Session(_) => t!("Сессия", "Session"),
         }
     }
@@ -297,6 +308,8 @@ enum FormKind {
         create: bool,
     },
     ChangeMaster,
+    /// A one-off session to an address that is not in the library.
+    Address,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,6 +424,16 @@ pub struct App {
     audit: Option<(Instant, Vec<crate::db::AuditRow>)>,
     /// Audit window: only targets unused for `audit_unused_days`.
     audit_unused_only: bool,
+    /// Candidates from the last scan, and a scan running in the background.
+    candidates: Vec<crate::candidates::Candidate>,
+    candidates_rx: Option<std::sync::mpsc::Receiver<Vec<crate::candidates::Candidate>>>,
+    candidate_marks: HashMap<String, crate::db::CandidateMark>,
+    /// Candidates window shows hidden ones too.
+    candidates_hidden: bool,
+    /// The first scan tells how many there are, once.
+    candidates_announced: bool,
+    /// Where shell history and ~/.ssh are: $HOME, a temporary one in tests.
+    home: Option<std::path::PathBuf>,
 }
 
 /// An ssh to run with the real terminal, Scomber suspended meanwhile.
@@ -468,6 +491,16 @@ impl App {
             foreign: Vec::new(),
             audit: None,
             audit_unused_only: false,
+            candidates: Vec::new(),
+            candidates_rx: None,
+            candidate_marks: HashMap::new(),
+            candidates_hidden: false,
+            candidates_announced: false,
+            home: if cfg!(test) {
+                None
+            } else {
+                std::env::var_os("HOME").map(std::path::PathBuf::from)
+            },
         };
         app.open_window(WinKind::Log);
         app.open_window(WinKind::Library);
@@ -572,7 +605,7 @@ impl App {
             WinKind::Log => Rect::new(d.x, d.bottom().saturating_sub(log_h), d.width, log_h),
             WinKind::Help => tv::centered(d, 72, d.height),
             WinKind::Vault => tv::centered(d, 84, 18),
-            WinKind::Connections | WinKind::Audit => Rect::new(
+            WinKind::Connections | WinKind::Audit | WinKind::Candidates => Rect::new(
                 d.x,
                 d.y,
                 d.width,
@@ -591,6 +624,23 @@ impl App {
 
     /// Called on every loop turn: daemon events, outside edits of library.toml.
     pub fn tick(&mut self) {
+        if let Some(rx) = &self.candidates_rx
+            && let Ok(found) = rx.try_recv()
+        {
+            self.candidates_rx = None;
+            self.candidates = found;
+            self.dirty = true;
+            if !self.candidates_announced {
+                self.candidates_announced = true;
+                let n = self.visible_candidates().len();
+                if n > 0 {
+                    self.say(tf!(
+                        "адресов, которых нет в библиотеке: {n} — Окна → Кандидаты (Alt+5)",
+                        "addresses not in the library: {n} — Windows → Candidates (Alt+5)"
+                    ));
+                }
+            }
+        }
         let mut said = Vec::new();
         for s in &mut self.sessions {
             said.extend(s.poll(self.db.as_ref()));
@@ -825,6 +875,11 @@ impl App {
                 }
                 self.open_window(WinKind::Connections);
             }
+            Cmd::ShowCandidates => {
+                self.scan_candidates();
+                self.open_window(WinKind::Candidates);
+            }
+            Cmd::SessionByAddress => self.open_form(FormKind::Address),
             Cmd::ShowAudit => {
                 self.audit = None;
                 self.open_window(WinKind::Audit);
@@ -895,8 +950,35 @@ impl App {
     /// Open a session window to the selected target.
     fn open_session(&mut self) {
         let Some(t) = self.selected_target() else {
-            return self.say(t!("сначала создайте цель (F7)", "create a target first (F7)"));
+            return self.say(t!(
+                "сначала создайте цель (F7) или откройте сессию по адресу (Ctrl+O)",
+                "create a target first (F7) or open a session to an address (Ctrl+O)"
+            ));
         };
+        self.open_session_for(t);
+    }
+
+    /// A one-off address goes to the candidates, under the key ssh will really use.
+    fn remember_address(&mut self, key: &TargetKey) {
+        if self.library.target(key).is_some() {
+            return;
+        }
+        let parsed = crate::procscan::Parsed {
+            kind: crate::procscan::Kind::Shell,
+            destination: format!("{}@{}", key.user, key.host),
+            resolve_args: vec!["-p".into(), key.port.to_string()],
+            identity: Vec::new(),
+            control: false,
+        };
+        let resolved = crate::procscan::resolve(&self.settings.ssh_program, &parsed)
+            .map(|r| TargetKey::new(r.user, r.host, r.port).to_string())
+            .unwrap_or_else(|| key.to_string());
+        if let Some(db) = &self.db {
+            let _ = db.candidate_seen(&resolved, "scomber", crate::daemon::now());
+        }
+    }
+
+    fn open_session_for(&mut self, t: Target) {
         let id = self.next_session;
         self.next_session += 1;
         let log = self.log_dir.as_ref().map(|d| {
@@ -1286,6 +1368,26 @@ impl App {
                 ],
                 0,
             ),
+            FormKind::Address => (
+                t!("Сессия по адресу", "Session to an address").to_string(),
+                vec![
+                    Field::Input {
+                        label: t!(
+                            "~А~дрес — user@host или user@host:port",
+                            "~A~ddress — user@host or user@host:port"
+                        ),
+                        ed: Editor::default(),
+                    },
+                    Field::Note(
+                        t!(
+                            "В библиотеку не добавляется; адрес останется в Кандидатах (Alt+5).",
+                            "Not added to the library; the address stays in Candidates (Alt+5)."
+                        )
+                        .into(),
+                    ),
+                ],
+                0,
+            ),
             FormKind::NewTarget => (
                 t!("Новая цель", "New target").to_string(),
                 target_fields(&Target::new(TargetKey::new("", "", 22)), true),
@@ -1407,6 +1509,19 @@ impl App {
                 }
                 return;
             }
+            FormKind::Address => {
+                let text = secret(0).trim().to_string();
+                match text.parse::<TargetKey>() {
+                    Ok(key) => {
+                        self.dialogs.pop();
+                        self.remember_address(&key);
+                        let t = self.library.target(&key).cloned().unwrap_or_else(|| Target::new(key));
+                        self.open_session_for(t);
+                    }
+                    Err(e) => set_error(self, e),
+                }
+                return;
+            }
             FormKind::ChangeMaster => {
                 let (old, new, again) = (secret(0), secret(1), secret(2));
                 if new.is_empty() {
@@ -1450,7 +1565,7 @@ impl App {
         };
 
         let result: Result<(String, Option<Row>), String> = match &kind {
-            FormKind::Prompt(_) | FormKind::Master { .. } | FormKind::ChangeMaster => return,
+            FormKind::Prompt(_) | FormKind::Master { .. } | FormKind::ChangeMaster | FormKind::Address => return,
             FormKind::NewTarget | FormKind::EditTarget(_) => (|| {
                 let key: TargetKey = text(0).trim().parse()?;
                 let identity: Vec<String> = text(1)
@@ -1867,8 +1982,9 @@ impl App {
                         2 => self.run(Cmd::ShowLog),
                         3 => self.run(Cmd::ShowConnections),
                         4 => self.run(Cmd::ShowAudit),
+                        5 => self.run(Cmd::ShowCandidates),
                         n => {
-                            // Alt+5… : session windows by their number.
+                            // Alt+6… : session windows by their number.
                             if let Some(i) = self.windows.iter().position(|w| w.number().map(u32::from) == Some(n)) {
                                 let w = self.windows.remove(i);
                                 self.windows.push(w);
@@ -1894,6 +2010,7 @@ impl App {
             KeyCode::F(6) => return self.run(Cmd::NextWindow),
             KeyCode::F(3) if alt => return self.run(Cmd::CloseWindow),
             KeyCode::Char(c) if ctrl && latin(c) == 'l' => return self.run(Cmd::ReloadLibrary),
+            KeyCode::Char(c) if ctrl && latin(c) == 'o' => return self.run(Cmd::SessionByAddress),
             _ => {}
         }
         let Some(top) = self.windows.last().map(|w| w.kind) else {
@@ -1904,6 +2021,7 @@ impl App {
             WinKind::Vault => self.vault_key(k),
             WinKind::Connections => self.connections_key(k),
             WinKind::Audit => self.audit_key(k),
+            WinKind::Candidates => self.candidates_key(k),
             WinKind::Library => self.library_key(k, ctrl, shift),
             WinKind::Log | WinKind::Help => {
                 let len = if top == WinKind::Log {
@@ -2032,6 +2150,140 @@ impl App {
                 ed.set_text(&key.to_string());
             }
             *focus = 3;
+        }
+    }
+
+    /// Look for candidates in the background: history, ssh_config, the database.
+    pub fn scan_candidates(&mut self) {
+        if self.candidates_rx.is_some() {
+            return;
+        }
+        if let Some(db) = &self.db {
+            self.candidate_marks = db.candidate_marks().unwrap_or_default();
+        }
+        let stored = self
+            .db
+            .as_ref()
+            .and_then(|d| d.candidates_stored().ok())
+            .unwrap_or_default();
+        let targets = self.library.targets().to_vec();
+        let ssh = self.settings.ssh_program.clone();
+        let Some(home) = self.home.clone() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.candidates_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::candidates::collect(&ssh, &home, &targets, stored));
+        });
+    }
+
+    /// Candidates to show: not in the library now, not hidden (unless asked).
+    fn visible_candidates(&self) -> Vec<(&crate::candidates::Candidate, bool)> {
+        self.candidates
+            .iter()
+            .filter(|c| {
+                let in_lib = |k: &str| k.parse::<TargetKey>().is_ok_and(|k| self.library.target(&k).is_some());
+                !in_lib(&c.key) && !in_lib(&c.suggest)
+            })
+            .map(|c| (c, self.candidate_marks.get(&c.key).is_some_and(|m| m.hides(c))))
+            .filter(|(_, hidden)| self.candidates_hidden || !hidden)
+            .collect()
+    }
+
+    fn candidates_key(&mut self, k: KeyEvent) {
+        let rows: Vec<(crate::candidates::Candidate, bool)> = self
+            .visible_candidates()
+            .into_iter()
+            .map(|(c, h)| (c.clone(), h))
+            .collect();
+        let n = rows.len();
+        let w = self.windows.last_mut().expect("candidates on top");
+        let sel = w.sel.min(n.saturating_sub(1));
+        match k.code {
+            KeyCode::Up => w.sel = sel.saturating_sub(1),
+            KeyCode::Down => w.sel = (sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Home => w.sel = 0,
+            KeyCode::End => w.sel = n.saturating_sub(1),
+            KeyCode::F(3) => {
+                self.candidates_hidden = !self.candidates_hidden;
+                w.sel = 0;
+            }
+            KeyCode::Enter | KeyCode::Insert => {
+                if let Some((c, _)) = rows.get(sel) {
+                    self.add_candidate(c);
+                }
+            }
+            KeyCode::Delete | KeyCode::Char(' ') => {
+                let Some((c, hidden)) = rows.get(sel) else { return };
+                let now = crate::daemon::now();
+                let (mark, msg) = if *hidden {
+                    (
+                        crate::db::CandidateMark::default(),
+                        tf!("{} снова предлагается", "{} is suggested again", c.suggest),
+                    )
+                } else if k.code == KeyCode::Delete {
+                    (
+                        crate::db::CandidateMark {
+                            hidden: true,
+                            ..Default::default()
+                        },
+                        tf!(
+                            "{} скрыт навсегда (F3 — показать скрытые)",
+                            "{} hidden for good (F3 shows hidden ones)",
+                            c.suggest
+                        ),
+                    )
+                } else {
+                    (
+                        crate::db::CandidateMark {
+                            hidden: false,
+                            snooze_until: Some(now),
+                            snooze_count: Some(c.count),
+                        },
+                        tf!(
+                            "{} скрыт, пока не встретится снова",
+                            "{} hidden until it is used again",
+                            c.suggest
+                        ),
+                    )
+                };
+                if let Some(db) = &self.db {
+                    match db.candidate_mark(&c.key, &mark, now) {
+                        Ok(()) => {
+                            self.candidate_marks.insert(c.key.clone(), mark);
+                            self.say(msg);
+                        }
+                        Err(e) => self.say(tf!("ОШИБКА: {e}", "ERROR: {e}")),
+                    }
+                } else {
+                    self.say(t!(
+                        "журнал недоступен — отметка не сохранится",
+                        "the journal is unavailable — the mark is not kept"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The new-target form filled in from a candidate: address, keys, jump.
+    fn add_candidate(&mut self, c: &crate::candidates::Candidate) {
+        self.add_to_library(&c.suggest);
+        if let Some(Dialog::Form {
+            kind: FormKind::NewTarget,
+            fields,
+            ..
+        }) = self.dialogs.last_mut()
+        {
+            if !c.identity.is_empty()
+                && let Some(ed) = fields.get_mut(1).and_then(Field::editor)
+            {
+                ed.set_text(&c.identity.join(", "));
+            }
+            if let Some(j) = &c.jump
+                && let Some(ed) = fields.get_mut(2).and_then(Field::editor)
+            {
+                ed.set_text(j);
+            }
         }
     }
 
@@ -2695,6 +2947,13 @@ impl App {
                 t!("~Alt+3~ Соединения", "~Alt+3~ Connections"),
                 t!("~Esc~ Закрыть", "~Esc~ Close"),
             ],
+            (None, Some(WinKind::Candidates)) => &[
+                t!("~Enter~ В библиотеку", "~Enter~ To library"),
+                t!("~Del~ Скрыть", "~Del~ Hide"),
+                t!("~Space~ Не сейчас", "~Space~ Not now"),
+                t!("~F3~ Скрытые", "~F3~ Hidden"),
+                t!("~Esc~ Закрыть", "~Esc~ Close"),
+            ],
             (None, Some(WinKind::Audit)) => &[
                 t!("~F3~ Неиспользуемые", "~F3~ Unused"),
                 t!("~Ins~ В библиотеку", "~Ins~ To library"),
@@ -2904,6 +3163,121 @@ impl App {
                         pal::DIM,
                     );
                 }
+            }
+            WinKind::Candidates => {
+                let rows = self.visible_candidates();
+                let flex = (inner.width as usize).saturating_sub(2 + 5 + 16 + 3);
+                let wa = flex * 45 / 100;
+                let ws = flex.saturating_sub(wa);
+                let row_text =
+                    |a: &str, b: &str, c: &str, d: &str| format!("{} {} {:>5} {:<16}", pad(a, wa), pad(b, ws), c, d);
+                let head = row_text(
+                    t!("Адрес", "Address"),
+                    t!("Где встречался", "Seen in"),
+                    t!("Раз", "Times"),
+                    t!("Последний раз", "Last used"),
+                );
+                tv::text(
+                    buf,
+                    inner.x + 1,
+                    inner.y,
+                    &head,
+                    inner.width.saturating_sub(2),
+                    pal::WIN,
+                );
+                let list_h = inner.height.saturating_sub(5) as usize;
+                let sel = w.sel.min(rows.len().saturating_sub(1));
+                if rows.is_empty() {
+                    let note = if self.candidates_rx.is_some() {
+                        t!(
+                            "Ищу в истории shell и ~/.ssh/config…",
+                            "Looking through shell history and ~/.ssh/config…"
+                        )
+                    } else {
+                        t!(
+                            "Кандидатов нет: всё, куда вы ходили, уже в библиотеке.",
+                            "No candidates: everywhere you went is in the library."
+                        )
+                    };
+                    tv::text(
+                        buf,
+                        inner.x + 1,
+                        inner.y + 2,
+                        note,
+                        inner.width.saturating_sub(2),
+                        pal::WIN_TEXT,
+                    );
+                }
+                let start = sel.saturating_sub(list_h.saturating_sub(1));
+                for (k, (c, hidden)) in rows.iter().enumerate().skip(start).take(list_h) {
+                    let y = inner.y + 1 + (k - start) as u16;
+                    let sources: Vec<&str> = c.sources.iter().map(|s| s.label()).collect();
+                    let last = c.last.map(fmt_unix).unwrap_or_else(|| "—".into());
+                    let name = if *hidden {
+                        format!("{} ×", c.suggest)
+                    } else {
+                        c.suggest.clone()
+                    };
+                    let line = row_text(&name, &sources.join(", "), &c.count.to_string(), &last);
+                    let st = if k == sel {
+                        if active { pal::LIST_SEL } else { pal::LIST_SEL_OFF }
+                    } else if *hidden {
+                        pal::DIM
+                    } else {
+                        pal::WIN_TEXT
+                    };
+                    tv::fill(buf, Rect::new(inner.x, y, inner.width, 1), " ", st);
+                    tv::text(buf, inner.x + 1, y, &line, inner.width.saturating_sub(2), st);
+                }
+                let y = inner.bottom().saturating_sub(4);
+                tv::fill(buf, Rect::new(inner.x, y, inner.width, 1), "─", pal::WIN_FRAME_OFF);
+                if let Some((c, _)) = rows.get(sel) {
+                    let resolved = if c.key != c.suggest {
+                        tf!("ssh идёт на {}", "ssh goes to {}", c.key)
+                    } else {
+                        String::new()
+                    };
+                    let mut extra = Vec::new();
+                    if !c.identity.is_empty() {
+                        extra.push(tf!("ключ {}", "key {}", c.identity.join(", ")));
+                    }
+                    if let Some(j) = &c.jump {
+                        extra.push(tf!("через {j}", "via {j}"));
+                    }
+                    let line1 = [resolved, extra.join(", ")]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("   ");
+                    tv::text(
+                        buf,
+                        inner.x + 1,
+                        y + 1,
+                        &line1,
+                        inner.width.saturating_sub(2),
+                        pal::WIN_TEXT,
+                    );
+                    tv::text(
+                        buf,
+                        inner.x + 1,
+                        y + 2,
+                        &c.example,
+                        inner.width.saturating_sub(2),
+                        pal::DIM,
+                    );
+                }
+                let hint = if self.candidates_hidden {
+                    t!(
+                        "× — скрытые; Del или Space на скрытом — снова предлагать. F3 — без скрытых.",
+                        "× marks hidden ones; Del or Space on one suggests it again. F3 hides them."
+                    )
+                } else {
+                    t!(
+                        "Enter — в библиотеку, Del — скрыть навсегда, Space — до следующего раза, F3 — скрытые.",
+                        "Enter adds to the library, Del hides for good, Space until next time, F3 shows hidden."
+                    )
+                };
+                tv::text(buf, inner.x + 1, y + 3, hint, inner.width.saturating_sub(2), pal::DIM);
             }
             WinKind::Audit => {
                 let rows = self.audit_rows();
@@ -3586,6 +3960,23 @@ impl App {
         })
     }
     #[cfg(test)]
+    pub(crate) fn db_ref(&self) -> Option<&Db> {
+        self.db.as_ref()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_home(&mut self, home: &std::path::Path, ssh: &str) {
+        self.home = Some(home.to_path_buf());
+        self.settings.ssh_program = ssh.to_string();
+    }
+    #[cfg(test)]
+    pub(crate) fn wait_candidates(&mut self) {
+        let t0 = Instant::now();
+        while self.candidates_rx.is_some() && t0.elapsed() < Duration::from_secs(5) {
+            self.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(test)]
     pub(crate) fn set_db(&mut self, db: Db) {
         self.db = Some(db);
     }
@@ -3873,6 +4264,11 @@ pub fn help_text() -> &'static str {
   audit_unused_days дней; F3 — только они. Сам Scomber ничего не
   удаляет. «?» — адреса, которых нет в библиотеке.
 
+~Кандидаты~ (Alt+5)
+  Адреса из истории shell, ~/.ssh/config, процессов ssh/scp/rsync и
+  сессий по адресу (Ctrl+O), которых нет в библиотеке. Enter — в
+  библиотеку, Del — скрыть навсегда, Space — пока не встретится снова.
+
 ~Пароли~
   Если ключ не подошёл, ssh спросит пароль — окно поверх всего.
   «Запомнить» кладёт пароль или фразу ключа в хранилище (age,
@@ -3883,7 +4279,7 @@ pub fn help_text() -> &'static str {
 ~Окна~
   F10, Alt+буква      меню (работает и в русской раскладке)
   F6                  следующее окно    F5  развернуть
-  Alt+1 … Alt+4       библиотека, журнал, соединения, ревизия
+  Alt+1 … Alt+5       библиотека, журнал, соединения, ревизия, кандидаты
   Esc                 закрыть окно; на пустом столе — выход
   Alt+X               выход
 
@@ -3931,6 +4327,11 @@ Shift + мышь — выделение средствами терминала.
   days; F3 shows only those. Scomber deletes nothing by itself.
   \"?\" marks addresses that are not in the library.
 
+~Candidates~ (Alt+5)
+  Addresses from shell history, ~/.ssh/config, ssh/scp/rsync processes
+  and sessions to an address (Ctrl+O) that are not in the library.
+  Enter adds one, Del hides it for good, Space until it is used again.
+
 ~Passwords~
   When no key works, ssh asks for a password in a window on top.
   \"Remember\" puts the password or key passphrase in the vault (age,
@@ -3941,7 +4342,7 @@ Shift + мышь — выделение средствами терминала.
 ~Windows~
   F10, Alt+letter     menu (works in the Russian layout too)
   F6                  next window       F5  zoom
-  Alt+1 … Alt+4       library, journal, connections, audit
+  Alt+1 … Alt+5       library, journal, connections, audit, candidates
   Esc                 close the window; on an empty desk, quit
   Alt+X               quit
 

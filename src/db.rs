@@ -4,6 +4,7 @@
 //! only records what happened. Targets are referenced by their display key
 //! `user@host[:port]`, so the journal stays readable on its own.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -51,7 +52,33 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE sessions ADD COLUMN failed INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v3: "not now" for a candidate lasts until it is seen more often than then.
+    r#"
+    ALTER TABLE candidates ADD COLUMN snooze_count INTEGER;
+    "#,
 ];
+
+/// What the user said about a candidate.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CandidateMark {
+    pub hidden: bool,
+    /// "Not now": hidden until seen after this time…
+    pub snooze_until: Option<i64>,
+    /// …or more often than this.
+    pub snooze_count: Option<u32>,
+}
+
+impl CandidateMark {
+    pub fn hides(&self, c: &crate::candidates::Candidate) -> bool {
+        if self.hidden {
+            return true;
+        }
+        match (self.snooze_until, self.snooze_count) {
+            (Some(until), Some(count)) => c.last.is_none_or(|l| l <= until) && c.count <= count,
+            _ => false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditRow {
@@ -217,6 +244,59 @@ impl Db {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    /// Candidates the daemon and Scomber recorded: key, sources, count, last seen.
+    pub fn candidates_stored(&self) -> anyhow::Result<Vec<crate::candidates::Stored>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT target, sources, seen_count, last_seen FROM candidates WHERE sources <> ''")?;
+        let rows = st
+            .query_map([], |r| {
+                let sources: String = r.get(1)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    sources
+                        .split(',')
+                        .filter_map(crate::candidates::Source::from_db)
+                        .collect(),
+                    r.get::<_, i64>(2)? as u32,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Hidden and "not now" marks by candidate key.
+    pub fn candidate_marks(&self) -> anyhow::Result<HashMap<String, CandidateMark>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT target, hidden, snooze_until, snooze_count FROM candidates")?;
+        let rows = st
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    CandidateMark {
+                        hidden: r.get(1)?,
+                        snooze_until: r.get(2)?,
+                        snooze_count: r.get::<_, Option<i64>>(3)?.map(|c| c as u32),
+                    },
+                ))
+            })?
+            .collect::<Result<HashMap<_, _>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Mark a candidate: hidden for good, "not now" (until seen again), or clear both.
+    pub fn candidate_mark(&self, key: &str, mark: &CandidateMark, now: i64) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT INTO candidates(target, sources, first_seen, last_seen, seen_count, hidden, snooze_until, snooze_count)
+             VALUES (?1, '', ?2, 0, 0, ?3, ?4, ?5)
+             ON CONFLICT(target) DO UPDATE SET hidden = ?3, snooze_until = ?4, snooze_count = ?5",
+            rusqlite::params![key, now, mark.hidden, mark.snooze_until, mark.snooze_count.map(i64::from)],
+        )?;
         Ok(())
     }
 

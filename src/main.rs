@@ -61,6 +61,12 @@ enum Command {
     Reload,
     /// Stop the daemon and all its tunnels
     Shutdown,
+    /// Addresses you used that are not in the library yet
+    Candidates {
+        /// Also show the hidden ones
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 /// The command line in the chosen language (also used for man pages).
@@ -109,6 +115,7 @@ fn localize(cmd: clap::Command) -> clap::Command {
         ("restart", "Перезапустить туннель (например, после правки библиотеки)"),
         ("reload", "Перечитать library.toml в работающем демоне"),
         ("shutdown", "Остановить демон и все его туннели"),
+        ("candidates", "Адреса, куда вы ходили, которых ещё нет в библиотеке"),
     ] {
         cmd = sub(name, about)(cmd);
     }
@@ -126,6 +133,7 @@ fn localize(cmd: clap::Command) -> clap::Command {
                 })
         });
     }
+    let cmd = cmd.mut_subcommand("candidates", |s| s.mut_arg("all", |a| a.help("Показать и скрытые")));
     cmd.mut_subcommand("import-tynec", |s| {
         s.mut_arg("file", |a| {
             a.help("Путь к config.json; по умолчанию ~/.config/tynec/config.json")
@@ -228,6 +236,39 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         tunnels
                     )
                 );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Candidates { all }) => {
+            let lib = Library::load(&library_path)?;
+            let settings = scomber::settings::Settings::load(&paths.settings_file())?;
+            let db = Db::open(&paths.database_file()).ok();
+            let stored = db.as_ref().and_then(|d| d.candidates_stored().ok()).unwrap_or_default();
+            let marks = db.as_ref().and_then(|d| d.candidate_marks().ok()).unwrap_or_default();
+            let found = scomber::candidates::collect(&settings.ssh_program, &paths.home, lib.targets(), stored);
+            let mut shown = 0;
+            for c in &found {
+                let hidden = marks.get(&c.key).is_some_and(|m| m.hides(c));
+                if hidden && !all {
+                    continue;
+                }
+                shown += 1;
+                let sources: Vec<&str> = c.sources.iter().map(|s| s.label()).collect();
+                let last = c.last.map(scomber::ui::fmt_date).unwrap_or_else(|| "—".into());
+                let mark = if hidden { t!(" [скрыт]", " [hidden]") } else { "" };
+                println!(
+                    "{:<36} {:>4}  {:<16} {}{mark}",
+                    c.suggest,
+                    c.count,
+                    last,
+                    sources.join(", ")
+                );
+                if c.suggest != c.key {
+                    println!("{:<36} = {}", "", c.key);
+                }
+            }
+            if shown == 0 {
+                println!("{}", t!("Кандидатов нет.", "No candidates."));
             }
             Ok(ExitCode::SUCCESS)
         }
