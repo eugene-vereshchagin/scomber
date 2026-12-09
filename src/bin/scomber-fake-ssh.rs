@@ -45,6 +45,7 @@ fn main() {
         };
         match a.as_str() {
             "-E" => log_file = Some(value()),
+            "-G" => {}
             "-L" | "-D" => binds.push(local_bind(&value())),
             "-p" => port = value(),
             "-R" | "-i" | "-o" | "-l" | "-J" | "-F" | "-b" | "-c" | "-m" | "-w" | "-W" | "-S" => {
@@ -63,6 +64,14 @@ fn main() {
         i += 1;
     }
     let destination = destination.unwrap_or_else(|| "unknown@unknown".into());
+    // `ssh -G`: print the resolved configuration like OpenSSH (only what Scomber reads).
+    if args.iter().any(|a| a == "-G") {
+        let (user, host) = destination
+            .rsplit_once('@')
+            .unwrap_or(("fakeuser", destination.as_str()));
+        println!("user {user}\nhostname {host}\nport {port}\nidentitiesonly no");
+        process::exit(0);
+    }
     let host = destination
         .rsplit_once('@')
         .map_or(destination.as_str(), |(_, h)| h)

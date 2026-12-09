@@ -47,7 +47,25 @@ const MIGRATIONS: &[&str] = &[
         snooze_until INTEGER                     -- suggest again after this time
     );
     "#,
+    // v2: failures for the audit, without guessing from exit_reason texts.
+    r#"
+    ALTER TABLE sessions ADD COLUMN failed INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditRow {
+    pub target: String,
+    pub tunnel_bind: Option<String>,
+    pub last: i64,
+    pub count: i64,
+    pub seconds: i64,
+    pub failures: i64,
+    /// e.g. "publickey /home/u/.ssh/laba", "password".
+    pub last_auth: Option<String>,
+    /// How many of `count` were seen from outside Scomber.
+    pub foreign: i64,
+}
 
 pub struct Db {
     conn: Connection,
@@ -132,12 +150,89 @@ impl Db {
         Ok(())
     }
 
-    pub fn session_close(&self, row: i64, ended_at: i64, reason: &str) -> anyhow::Result<()> {
+    pub fn session_close(&self, row: i64, ended_at: i64, reason: &str, failed: bool) -> anyhow::Result<()> {
         self.conn.execute(
-            "UPDATE sessions SET ended_at = ?1, exit_reason = ?2 WHERE id = ?3 AND ended_at IS NULL",
-            rusqlite::params![ended_at, reason, row],
+            "UPDATE sessions SET ended_at = ?1, exit_reason = ?2, failed = ?3 WHERE id = ?4 AND ended_at IS NULL",
+            rusqlite::params![ended_at, reason, failed, row],
         )?;
         Ok(())
+    }
+
+    /// A connection seen in /proc, not started by Scomber.
+    pub fn foreign_open(&self, f: &crate::procscan::Foreign) -> anyhow::Result<i64> {
+        self.conn.execute(
+            "INSERT INTO sessions(target, kind, origin, pid, started_at, auth_method, auth_key)
+             VALUES (?1, ?2, 'foreign', ?3, ?4, 'unknown', ?5)",
+            rusqlite::params![f.target, f.kind.db(), f.pid, f.started_at, f.auth_guess],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn foreign_close(&self, row: i64, ended_at: i64, read: u64, written: u64) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET ended_at = ?1, exit_reason = 'процесс завершён', bytes_read = ?2, bytes_written = ?3
+             WHERE id = ?4 AND ended_at IS NULL",
+            rusqlite::params![ended_at, read as i64, written as i64, row],
+        )?;
+        Ok(())
+    }
+
+    /// Note that `target` was seen in `source` (process, history, ssh_config, scomber).
+    pub fn candidate_seen(&self, target: &str, source: &str, at: i64) -> anyhow::Result<()> {
+        let existing: Option<String> = self
+            .conn
+            .query_row("SELECT sources FROM candidates WHERE target = ?1", [target], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match existing {
+            None => {
+                self.conn.execute(
+                    "INSERT INTO candidates(target, sources, first_seen, last_seen) VALUES (?1, ?2, ?3, ?3)",
+                    rusqlite::params![target, source, at],
+                )?;
+            }
+            Some(sources) => {
+                let mut list: Vec<&str> = sources.split(',').filter(|s| !s.is_empty()).collect();
+                if !list.contains(&source) {
+                    list.push(source);
+                }
+                self.conn.execute(
+                    "UPDATE candidates SET sources = ?1, last_seen = MAX(last_seen, ?2), seen_count = seen_count + 1
+                     WHERE target = ?3",
+                    rusqlite::params![list.join(","), at, target],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Per target (and tunnel bind): last use, count, total seconds, last auth, failures.
+    pub fn audit(&self, now: i64) -> anyhow::Result<Vec<AuditRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT target, tunnel_bind, MAX(started_at), COUNT(*),
+                    SUM(COALESCE(ended_at, ?1) - started_at), SUM(failed),
+                    (SELECT s2.auth_method || COALESCE(' ' || s2.auth_key, '') FROM sessions s2
+                      WHERE s2.target = s.target AND s2.tunnel_bind IS s.tunnel_bind AND s2.auth_method IS NOT NULL
+                      ORDER BY s2.started_at DESC LIMIT 1),
+                    SUM(origin = 'foreign')
+             FROM sessions s GROUP BY target, tunnel_bind ORDER BY target, tunnel_bind",
+        )?;
+        let rows = st
+            .query_map([now], |r| {
+                Ok(AuditRow {
+                    target: r.get(0)?,
+                    tunnel_bind: r.get(1)?,
+                    last: r.get(2)?,
+                    count: r.get(3)?,
+                    seconds: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    failures: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    last_auth: r.get(6)?,
+                    foreign: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Close journal rows of non-tunnel sessions whose process is gone (a crashed TUI).
@@ -152,7 +247,7 @@ impl Db {
         for (id, pid) in rows {
             let alive = pid.is_some_and(|p| Path::new(&format!("/proc/{p}")).exists());
             if !alive {
-                self.session_close(id, now, "Scomber был прерван")?;
+                self.session_close(id, now, "Scomber был прерван", false)?;
                 n += 1;
             }
         }

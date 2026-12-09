@@ -267,6 +267,7 @@ fn space_on_tunnel_asks_daemon_and_live_status_is_shown() {
         library: String::new(),
         library_error: None,
         tunnels: vec![status(TUNNEL_ID, Phase::Up)],
+        foreign: vec![],
     }));
     let s = t.draw();
     assert!(s.contains("● работает 00:00:0"), "{s}");
@@ -696,5 +697,88 @@ fn host_key_prompt_shows_fingerprint_and_accepts_with_hotkey() {
     t.typed("д");
     assert!(
         matches!(t.shared.borrow().requests.last(), Some(Request::Answer { id: 3, value: Some(v), .. }) if v == "yes")
+    );
+}
+
+// ---- connections and audit (phase 5) ----
+
+#[test]
+fn connections_window_lists_own_and_foreign_and_adds_to_library() {
+    let mut t = T::new();
+    t.shared.borrow_mut().updates.push(Update::Snapshot(DaemonStatus {
+        pid: 1,
+        version: "t".into(),
+        library: String::new(),
+        library_error: None,
+        tunnels: vec![status(TUNNEL_ID, Phase::Up)],
+        foreign: vec![crate::procscan::Foreign {
+            pid: 777,
+            kind: crate::procscan::Kind::Scp,
+            target: "admin@db.lan:2200".into(),
+            command: "scp -P 2200 dump.sql admin@db.lan:/tmp/".into(),
+            auth_guess: "неизвестно".into(),
+            started_at: crate::daemon::now() - 65,
+            bytes_read: 2048,
+            bytes_written: 5 << 20,
+        }],
+    }));
+    t.mods(KeyCode::Char('3'), KeyModifiers::ALT);
+    let s = t.draw();
+    assert!(s.contains(" Соединения "), "{s}");
+    assert!(
+        s.contains("туннель L 127.0.0.1:18") && s.contains("ключ /k/laba (ED25519)"),
+        "{s}"
+    );
+    assert!(
+        s.contains("L 127.0.0.1:18081 → 127.0.0.1:8080"),
+        "full route in details: {s}"
+    );
+    assert!(s.contains("scp (вне Scomber)") && s.contains("00:01:0"), "{s}");
+    t.key(KeyCode::Down);
+    let s = t.draw();
+    assert!(
+        s.contains("scp -P 2200 dump.sql") && s.contains("записано 5.0 МБ"),
+        "details: {s}"
+    );
+    t.key(KeyCode::Insert);
+    assert_eq!(t.app.top_dialog_title().as_deref(), Some("Новая цель"));
+    t.typed("бэкап базы").key(KeyCode::F(2));
+    assert!(t.app.library().target(&"admin@db.lan:2200".parse().unwrap()).is_some());
+}
+
+#[test]
+fn audit_window_shows_usage_and_filters_unused() {
+    let mut t = T::new();
+    let db = crate::db::Db::open_in_memory().unwrap();
+    let now = crate::daemon::now();
+    let row = db.session_open("root@lab", "shell", Some(1), now - 3600).unwrap();
+    db.session_close(row, now - 3000, "сессия завершена", false).unwrap();
+    let row = db.session_open("root@lab", "shell", Some(2), now - 600).unwrap();
+    db.session_auth(
+        row,
+        &crate::sshlog::AuthInfo {
+            method: "publickey".into(),
+            key: Some("/k/laba".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.session_close(row, now - 500, "ошибка ssh", true).unwrap();
+    db.session_open("ghost@old:22", "shell", None, now - 100).unwrap();
+    t.app.set_db(db);
+    t.mods(KeyCode::Char('4'), KeyModifiers::ALT);
+    let s = t.draw();
+    assert!(s.contains(" Ревизия "), "{s}");
+    let lab = s.lines().find(|l| l.contains("▸ root@lab")).expect("lab row");
+    assert!(lab.contains("ключ /k/laba") && lab.contains("00:11:40"), "{lab}");
+    assert!(lab.trim_end_matches(['║', ' ']).ends_with('1'), "one failure: {lab}");
+    let karal = s.lines().find(|l| l.contains("▸ karal@vps178")).expect("karal row");
+    assert!(karal.contains("никогда"), "{karal}");
+    assert!(s.contains("? ghost@old"), "used but not in the library: {s}");
+    t.key(KeyCode::F(3));
+    let s = t.draw();
+    assert!(
+        !s.contains("▸ root@lab") && s.contains("▸ karal@vps178"),
+        "only unused: {s}"
     );
 }

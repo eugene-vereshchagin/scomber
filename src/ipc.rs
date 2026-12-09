@@ -141,6 +141,9 @@ pub struct DaemonStatus {
     /// Set when the last reload failed; the daemon keeps the previous library.
     pub library_error: Option<String>,
     pub tunnels: Vec<TunnelStatus>,
+    /// Connections made outside Scomber, from the last /proc scan.
+    #[serde(default)]
+    pub foreign: Vec<crate::procscan::Foreign>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -188,6 +191,10 @@ pub enum Event {
         source: String,
     },
     Vault(VaultInfo),
+    /// The foreign connections after a /proc scan.
+    Foreign {
+        connections: Vec<crate::procscan::Foreign>,
+    },
 }
 
 /// Synchronous client for the CLI.

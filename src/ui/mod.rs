@@ -76,7 +76,10 @@ pub fn run(paths: Paths, library: PathBuf) -> anyhow::Result<()> {
                     ex.argv.join(" ")
                 );
                 let started = crate::daemon::now();
-                let res = std::process::Command::new(&ex.argv[0]).args(&ex.argv[1..]).spawn();
+                let res = std::process::Command::new(&ex.argv[0])
+                    .args(&ex.argv[1..])
+                    .env("SCOMBER_OWN", "1")
+                    .spawn();
                 let (pid, outcome) = match res {
                     Ok(mut child) => {
                         let pid = child.id();

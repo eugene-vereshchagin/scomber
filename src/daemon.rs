@@ -102,6 +102,10 @@ struct Daemon {
     tokens: HashMap<String, TokenInfo>,
     pending: BTreeMap<u64, Pending>,
     next_prompt: u64,
+    /// Connections seen in /proc, by pid, with their journal rows.
+    foreign: BTreeMap<u32, (crate::procscan::Foreign, Option<i64>)>,
+    /// Targets in the library, to tell candidates from known ones.
+    known_targets: std::collections::HashSet<String>,
 }
 
 impl Daemon {
@@ -146,7 +150,10 @@ impl Daemon {
     /// a changed or removed entry is only marked, the user decides when to restart.
     fn reload(&mut self) -> Result<String, String> {
         let library = match Library::load(&self.library_path) {
-            Ok(l) => l,
+            Ok(l) => {
+                self.known_targets = l.targets().iter().map(|t| t.key.to_string()).collect();
+                l
+            }
             Err(e) => {
                 let msg = e.to_string();
                 self.library_error = Some(msg.clone());
@@ -311,7 +318,7 @@ impl Daemon {
     fn on_report(&mut self, id: TunnelId, report: Report) {
         let Some(e) = self.entries.get_mut(&id) else { return };
         let t = now();
-        let mut journal_end: Option<(i64, String)> = None;
+        let mut journal_end: Option<(i64, String, bool)> = None;
         let mut journal_start = false;
         let mut log_line: Option<(&str, String)> = None;
         match report {
@@ -365,7 +372,7 @@ impl Daemon {
                 attempt,
             } => {
                 if let Some(s) = e.session.take() {
-                    journal_end = Some((s, reason.clone()));
+                    journal_end = Some((s, reason.clone(), true));
                 }
                 e.status.phase = Phase::Backoff;
                 e.status.pid = None;
@@ -400,7 +407,11 @@ impl Daemon {
                     }
                 }
                 if let Some(s) = e.session.take() {
-                    journal_end = Some((s, reason.clone().unwrap_or_else(|| "остановлен пользователем".into())));
+                    journal_end = Some((
+                        s,
+                        reason.clone().unwrap_or_else(|| "остановлен пользователем".into()),
+                        reason.is_some(),
+                    ));
                 }
                 e.running = None;
                 e.stop = None;
@@ -440,8 +451,8 @@ impl Daemon {
                 );
             }
         }
-        if let (Some((row, reason)), Some(db)) = (journal_end, self.db.as_ref()) {
-            let _ = journal_close(db, row, &reason, e.status.bytes_read, e.status.bytes_written);
+        if let (Some((row, reason, failed)), Some(db)) = (journal_end, self.db.as_ref()) {
+            let _ = journal_close(db, row, &reason, failed, e.status.bytes_read, e.status.bytes_written);
         }
         let gone = e.running.is_none() && e.configured.is_none();
         self.emit_tunnel(&id);
@@ -460,6 +471,7 @@ impl Daemon {
             library: self.library_path.display().to_string(),
             library_error: self.library_error.clone(),
             tunnels: self.entries.values().map(|e| e.status.clone()).collect(),
+            foreign: self.foreign.values().map(|(f, _)| f.clone()).collect(),
         }
     }
 
@@ -530,6 +542,42 @@ impl Daemon {
             Ok(message) => Response::Ok { message },
             Err(message) => Response::Error { message },
         }
+    }
+
+    /// A /proc scan finished: journal new and gone foreign connections.
+    fn on_scan(&mut self, found: Vec<crate::procscan::Foreign>) {
+        let t = now();
+        let pids: std::collections::HashSet<u32> = found.iter().map(|f| f.pid).collect();
+        let gone: Vec<u32> = self.foreign.keys().filter(|p| !pids.contains(p)).copied().collect();
+        for pid in gone {
+            if let Some((f, row)) = self.foreign.remove(&pid) {
+                if let (Some(db), Some(row)) = (&self.db, row) {
+                    let _ = db.foreign_close(row, t, f.bytes_read, f.bytes_written);
+                }
+                self.emit_log("info", format!("{}: {} завершён (PID {pid})", f.target, f.kind.label()));
+            }
+        }
+        for f in found {
+            match self.foreign.get_mut(&f.pid) {
+                Some((old, _)) => *old = f,
+                None => {
+                    let row = self.db.as_ref().and_then(|db| db.foreign_open(&f).ok());
+                    if !self.known_targets.contains(&f.target)
+                        && let Some(db) = &self.db
+                    {
+                        let _ = db.candidate_seen(&f.target, "process", t);
+                    }
+                    self.emit_log(
+                        "info",
+                        format!("{}: {} вне Scomber (PID {})", f.target, f.kind.label(), f.pid),
+                    );
+                    self.foreign.insert(f.pid, (f, row));
+                }
+            }
+        }
+        let _ = self.events.send(Event::Foreign {
+            connections: self.foreign.values().map(|(f, _)| f.clone()).collect(),
+        });
     }
 
     fn vault_info(&self) -> VaultInfo {
@@ -785,7 +833,7 @@ impl Daemon {
         .await;
         if let Some(db) = &self.db {
             let _ = db.conn().execute(
-                "UPDATE sessions SET ended_at = ?1, exit_reason = 'демон остановлен' WHERE ended_at IS NULL AND origin = 'own' AND kind = 'tunnel'",
+                "UPDATE sessions SET ended_at = ?1, exit_reason = 'демон остановлен' WHERE ended_at IS NULL AND (origin = 'foreign' OR (origin = 'own' AND kind = 'tunnel'))",
                 [now()],
             );
         }
@@ -811,10 +859,10 @@ fn journal_open(db: &Db, s: &TunnelStatus) -> anyhow::Result<i64> {
     Ok(db.conn().last_insert_rowid())
 }
 
-fn journal_close(db: &Db, row: i64, reason: &str, read: u64, written: u64) -> anyhow::Result<()> {
+fn journal_close(db: &Db, row: i64, reason: &str, failed: bool, read: u64, written: u64) -> anyhow::Result<()> {
     db.conn().execute(
-        "UPDATE sessions SET ended_at = ?1, exit_reason = ?2, bytes_read = ?3, bytes_written = ?4 WHERE id = ?5",
-        rusqlite::params![now(), reason, read as i64, written as i64, row],
+        "UPDATE sessions SET ended_at = ?1, exit_reason = ?2, failed = ?3, bytes_read = ?4, bytes_written = ?5 WHERE id = ?6",
+        rusqlite::params![now(), reason, failed, read as i64, written as i64, row],
     )?;
     Ok(())
 }
@@ -822,7 +870,8 @@ fn journal_close(db: &Db, row: i64, reason: &str, read: u64, written: u64) -> an
 enum Msg {
     Request(Request, Reply),
     Subscribe(oneshot::Sender<(DaemonStatus, broadcast::Receiver<Event>)>),
-    Shutdown(Reply),
+    /// The reply, and a signal the connection gives once it has written it.
+    Shutdown(Reply, oneshot::Receiver<()>),
 }
 
 /// Run the daemon in the foreground until SIGTERM/SIGINT or a Shutdown request.
@@ -857,6 +906,11 @@ pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Resu
                 "UPDATE sessions SET ended_at = started_at, exit_reason = 'демон был прерван' WHERE ended_at IS NULL AND origin = 'own' AND kind = 'tunnel'",
                 [],
             );
+            // Foreign connections seen before: we no longer know when they ended.
+            let _ = db.conn().execute(
+                "UPDATE sessions SET ended_at = ?1, exit_reason = 'демон был остановлен' WHERE ended_at IS NULL AND origin = 'foreign'",
+                [now()],
+            );
             Some(db)
         }
         Err(e) => {
@@ -881,6 +935,8 @@ pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Resu
         tokens: HashMap::new(),
         pending: BTreeMap::new(),
         next_prompt: 1,
+        foreign: BTreeMap::new(),
+        known_targets: Default::default(),
     };
     let _ = d.reload();
     let autostart: Vec<TunnelId> = d
@@ -905,7 +961,34 @@ pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Resu
     let mut sighup = signal(SignalKind::hangup())?;
     let mut restarts: Vec<TunnelId> = Vec::new();
     let mut housekeeping = tokio::time::interval(Duration::from_secs(1));
-    let mut shutdown_reply: Option<Reply> = None;
+    // /proc scans run off the actor: `ssh -G` for new processes takes a few milliseconds each.
+    let (scan_tx, mut scan_rx) = mpsc::channel::<Vec<crate::procscan::Foreign>>(2);
+    if d.settings.scan_interval_secs > 0 {
+        let every = Duration::from_secs(d.settings.scan_interval_secs.into());
+        let ssh = d.settings.ssh_program.clone();
+        tokio::spawn(async move {
+            let mut scanner = Some(crate::procscan::Scanner::default());
+            let mut tick = tokio::time::interval(every);
+            loop {
+                tick.tick().await;
+                let Some(mut sc) = scanner.take() else { return };
+                let ssh = ssh.clone();
+                let Ok((sc, found)) = tokio::task::spawn_blocking(move || {
+                    let found = sc.scan(&ssh);
+                    (sc, found)
+                })
+                .await
+                else {
+                    return;
+                };
+                scanner = Some(sc);
+                if scan_tx.send(found).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    let mut shutdown_reply: Option<(Reply, oneshot::Receiver<()>)> = None;
 
     loop {
         tokio::select! {
@@ -951,11 +1034,12 @@ pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Resu
                     }
                     let _ = d.events.send(Event::Vault(d.vault_info()));
                 }
-                Msg::Shutdown(reply) => {
-                    shutdown_reply = Some(reply);
+                Msg::Shutdown(reply, written) => {
+                    shutdown_reply = Some((reply, written));
                     break;
                 }
             },
+            Some(found) = scan_rx.recv() => d.on_scan(found),
             _ = housekeeping.tick() => {
                 d.expire_prompts();
                 d.vault_autolock();
@@ -973,10 +1057,12 @@ pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Resu
     accept.abort();
     d.shutdown().await;
     let _ = fs::remove_file(&socket);
-    if let Some(reply) = shutdown_reply {
+    if let Some((reply, written)) = shutdown_reply {
         let _ = reply.send(Response::Ok {
             message: "демон остановлен".into(),
         });
+        // Returning drops the runtime and with it the connection task: let it write first.
+        let _ = tokio::time::timeout(Duration::from_secs(1), written).await;
     }
     drop(lock);
     Ok(())
@@ -1047,12 +1133,15 @@ async fn serve(stream: UnixStream, msg_tx: mpsc::Sender<Msg>) {
             }
             Request::Shutdown => {
                 let (tx, rx) = oneshot::channel();
-                if msg_tx.send(Msg::Shutdown(tx)).await.is_err() {
+                let (written_tx, written_rx) = oneshot::channel();
+                if msg_tx.send(Msg::Shutdown(tx, written_rx)).await.is_err() {
                     return;
                 }
                 if let Ok(resp) = rx.await {
                     let _ = write_json(&mut write, &resp).await;
+                    let _ = write.flush().await;
                 }
+                let _ = written_tx.send(());
                 return;
             }
             other => {

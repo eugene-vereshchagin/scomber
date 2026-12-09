@@ -34,6 +34,10 @@ pub struct Settings {
     pub session_triple_esc: bool,
     /// The vault locks itself after this many minutes without use (0: never).
     pub vault_lock_minutes: u32,
+    /// How often the daemon looks for ssh/scp/rsync started outside Scomber (0: never).
+    pub scan_interval_secs: u32,
+    /// The audit window marks targets unused for this many days.
+    pub audit_unused_days: u32,
 }
 
 impl Default for Settings {
@@ -52,6 +56,8 @@ impl Default for Settings {
             session_scrollback: 5000,
             session_triple_esc: false,
             vault_lock_minutes: 30,
+            scan_interval_secs: 10,
+            audit_unused_days: 90,
         }
     }
 }

@@ -36,7 +36,15 @@ impl Env {
         fs::write(home.join(".config/scomber/library.toml"), library).unwrap();
         fs::write(
             home.join(".config/scomber/settings.toml"),
-            format!("stats_interval_secs = 1\nconnect_timeout_secs = 2\nready_grace_secs = 2\n{settings}"),
+            format!(
+                "stats_interval_secs = 1\nconnect_timeout_secs = 2\nready_grace_secs = 2\n{}{settings}",
+                // Test daemons must not see each other's ssh: scanning only where a test asks.
+                if settings.contains("scan_interval_secs") {
+                    ""
+                } else {
+                    "scan_interval_secs = 0\n"
+                }
+            ),
         )
         .unwrap();
         let mut env = Self {
@@ -672,4 +680,72 @@ fn askpass_needs_a_known_token() {
         Response::Error { message } => assert!(message.contains("ещё нет") || message.contains("нет"), "{message}"),
         other => panic!("{other:?}"),
     }
+}
+
+// ---- phase 5: connections outside Scomber ----
+
+#[test]
+fn foreign_ssh_is_seen_journaled_and_closed() {
+    let env = Env::new(&library(&[]), "", "scan_interval_secs = 1\n");
+    let mut sub = subscriber(&env);
+    // An ssh the user started by hand: waits for a banner that never comes.
+    let mut child = Command::new("ssh")
+        .args([
+            "-F",
+            "/dev/null",
+            "-o",
+            "ProxyCommand=sleep 30",
+            "-p",
+            "2299",
+            "ops@seen-by-scan.invalid",
+            "true",
+        ])
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("ssh");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let f = loop {
+        if let Some(f) = env.status().foreign.into_iter().find(|f| f.pid == child.id()) {
+            break f;
+        }
+        assert!(Instant::now() < deadline, "not seen:\n{}", env.daemon_log());
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(f.target, "ops@seen-by-scan.invalid:2299");
+    // The TUI hears about it as an event, and its stream survives the scans.
+    loop {
+        match sub
+            .read_response()
+            .unwrap_or_else(|e| panic!("{e}\n{}", env.daemon_log()))
+        {
+            Response::Event(Event::Foreign { connections: list }) if list.iter().any(|x| x.pid == child.id()) => break,
+            _ => continue,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while env.status().foreign.iter().any(|f| f.pid == child.id()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let db = rusqlite_open(&env.home.join(".local/state/scomber/scomber.db"));
+    let (origin, ended, reason): (String, Option<i64>, Option<String>) = db
+        .query_row(
+            "SELECT origin, ended_at, exit_reason FROM sessions WHERE target = 'ops@seen-by-scan.invalid:2299'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(origin, "foreign");
+    assert!(ended.is_some());
+    assert_eq!(reason.as_deref(), Some("процесс завершён"));
+    let sources: String = db
+        .query_row(
+            "SELECT sources FROM candidates WHERE target = 'ops@seen-by-scan.invalid:2299'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sources, "process", "not in the library: a candidate");
 }

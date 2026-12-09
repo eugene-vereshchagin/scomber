@@ -90,7 +90,7 @@ impl Session {
                 "\r\n\x1b[0;{color}m[Scomber] {reason}. Esc — закрыть окно.\x1b[0m"
             ));
             if let (Some(db), Some(row)) = (db, self.journal) {
-                let _ = db.session_close(row, crate::daemon::now(), &reason);
+                let _ = db.session_close(row, crate::daemon::now(), &reason, !st.success());
             }
             out.push(format!("{}: {reason}", self.target));
             self.ended = Some(reason);
@@ -267,7 +267,7 @@ impl Session {
         if self.ended.is_none() {
             self.pty.kill();
             if let (Some(db), Some(row)) = (db, self.journal) {
-                let _ = db.session_close(row, crate::daemon::now(), reason);
+                let _ = db.session_close(row, crate::daemon::now(), reason, false);
             }
             self.ended = Some(reason.into());
         }

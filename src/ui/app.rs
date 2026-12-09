@@ -55,6 +55,8 @@ pub enum Cmd {
     About,
     ShowVault,
     LockVault,
+    ShowConnections,
+    ShowAudit,
     OpenSession,
     SessionFullTerminal,
     SessionNewWindow,
@@ -127,9 +129,11 @@ static MENUS: &[Menu] = &[
         items: &[
             item("~Б~иблиотека", "Alt+1", Cmd::ShowLibrary),
             item("~Ж~урнал", "Alt+2", Cmd::ShowLog),
+            item("С~о~единения", "Alt+3", Cmd::ShowConnections),
+            item("~Р~евизия", "Alt+4", Cmd::ShowAudit),
             SEP,
             item("~С~ледующее", "F6", Cmd::NextWindow),
-            item("~Р~азвернуть", "F5", Cmd::Zoom),
+            item("Разверну~т~ь", "F5", Cmd::Zoom),
             item("~З~акрыть", "Esc", Cmd::CloseWindow),
         ],
     },
@@ -156,6 +160,8 @@ pub enum WinKind {
     Log,
     Help,
     Vault,
+    Connections,
+    Audit,
     /// An interactive session, by `Session::id`.
     Session(u32),
 }
@@ -172,13 +178,15 @@ struct Window {
 }
 
 impl Window {
-    fn number(&self) -> u8 {
+    /// The Alt+digit of the window, as shown in its frame.
+    fn number(&self) -> Option<u8> {
         match self.kind {
-            WinKind::Library => 1,
-            WinKind::Log => 2,
-            WinKind::Help => 3,
-            WinKind::Vault => 3,
-            WinKind::Session(id) => (3 + id).min(9) as u8,
+            WinKind::Library => Some(1),
+            WinKind::Log => Some(2),
+            WinKind::Connections => Some(3),
+            WinKind::Audit => Some(4),
+            WinKind::Help | WinKind::Vault => None,
+            WinKind::Session(id) => (id + 4 <= 9).then_some((id + 4) as u8),
         }
     }
     fn title(&self) -> &'static str {
@@ -187,6 +195,8 @@ impl Window {
             WinKind::Log => "Журнал",
             WinKind::Help => "Клавиши",
             WinKind::Vault => "Хранилище паролей",
+            WinKind::Connections => "Соединения",
+            WinKind::Audit => "Ревизия",
             WinKind::Session(_) => "Сессия",
         }
     }
@@ -355,6 +365,12 @@ pub struct App {
     vault: VaultInfo,
     /// An answer waiting for the vault to open, so it can be remembered.
     pending_answer: Option<(u64, zeroize::Zeroizing<String>)>,
+    /// Connections outside Scomber, from the daemon's scans.
+    foreign: Vec<crate::procscan::Foreign>,
+    /// Audit rows and when they were read.
+    audit: Option<(Instant, Vec<crate::db::AuditRow>)>,
+    /// Audit window: only targets unused for `audit_unused_days`.
+    audit_unused_only: bool,
 }
 
 /// An ssh to run with the real terminal, Scomber suspended meanwhile.
@@ -409,6 +425,9 @@ impl App {
             socket: None,
             vault: VaultInfo::default(),
             pending_answer: None,
+            foreign: Vec::new(),
+            audit: None,
+            audit_unused_only: false,
         };
         app.open_window(WinKind::Log);
         app.open_window(WinKind::Library);
@@ -513,6 +532,12 @@ impl App {
             WinKind::Log => Rect::new(d.x, d.bottom().saturating_sub(log_h), d.width, log_h),
             WinKind::Help => tv::centered(d, 72, d.height),
             WinKind::Vault => tv::centered(d, 84, 18),
+            WinKind::Connections | WinKind::Audit => Rect::new(
+                d.x,
+                d.y,
+                d.width,
+                d.height.saturating_sub(if log_open { log_h } else { 0 }),
+            ),
             WinKind::Session(_) => Rect::new(
                 d.x,
                 d.y,
@@ -540,6 +565,7 @@ impl App {
             self.dirty = true;
             match u {
                 Update::Snapshot(s) => {
+                    self.foreign = s.foreign;
                     self.tunnels = s.tunnels.into_iter().map(|t| (t.id.clone(), t)).collect();
                     self.daemon_library_error = s.library_error;
                 }
@@ -576,6 +602,7 @@ impl App {
                     }
                 }
                 Update::Event(DEvent::Vault(v)) => self.vault = v,
+                Update::Event(DEvent::Foreign { connections }) => self.foreign = connections,
                 Update::Disconnected => {
                     self.tunnels.clear();
                     self.vault = VaultInfo::default();
@@ -735,6 +762,20 @@ impl App {
             }
             Cmd::Help => self.open_window(WinKind::Help),
             Cmd::OpenSession => self.open_session(),
+            Cmd::ShowConnections => {
+                // Only the daemon watches /proc: start it so foreign connections show up.
+                if !self.link.connected()
+                    && self.settings.scan_interval_secs > 0
+                    && let Err(e) = self.link.request(Request::Status, true)
+                {
+                    self.say(format!("демон не запущен: {e}"));
+                }
+                self.open_window(WinKind::Connections);
+            }
+            Cmd::ShowAudit => {
+                self.audit = None;
+                self.open_window(WinKind::Audit);
+            }
             Cmd::ShowVault => {
                 self.open_window(WinKind::Vault);
                 if let Ok(Response::Vault(v)) = self.link.request(Request::VaultStatus, true) {
@@ -865,7 +906,7 @@ impl App {
         if let Some(db) = &self.db
             && let Ok(row) = db.session_open(&target.to_string(), "shell", pid, started)
         {
-            let _ = db.session_close(row, crate::daemon::now(), &reason);
+            let _ = db.session_close(row, crate::daemon::now(), &reason, !matches!(result, Ok(0)));
         }
         self.say(format!("{target}: {reason}"));
         self.dirty = true;
@@ -882,6 +923,7 @@ impl App {
         };
         let mut c = std::process::Command::new(&cmd[0]);
         c.args(&cmd[1..])
+            .env("SCOMBER_OWN", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -905,7 +947,7 @@ impl App {
                         Err(e) => e.to_string(),
                     };
                     if let (Some(db), Some(row)) = (db, row) {
-                        let _ = db.session_close(row, crate::daemon::now(), &reason);
+                        let _ = db.session_close(row, crate::daemon::now(), &reason, false);
                     }
                 });
             }
@@ -1683,9 +1725,11 @@ impl App {
                     match d {
                         1 => self.run(Cmd::ShowLibrary),
                         2 => self.run(Cmd::ShowLog),
+                        3 => self.run(Cmd::ShowConnections),
+                        4 => self.run(Cmd::ShowAudit),
                         n => {
-                            // Alt+4… : session windows by their number.
-                            if let Some(i) = self.windows.iter().position(|w| w.number() as u32 == n && n > 3) {
+                            // Alt+5… : session windows by their number.
+                            if let Some(i) = self.windows.iter().position(|w| w.number().map(u32::from) == Some(n)) {
                                 let w = self.windows.remove(i);
                                 self.windows.push(w);
                                 self.captured = true;
@@ -1715,6 +1759,8 @@ impl App {
         match top {
             WinKind::Session(_) => {}
             WinKind::Vault => self.vault_key(k),
+            WinKind::Connections => self.connections_key(k),
+            WinKind::Audit => self.audit_key(k),
             WinKind::Library => self.library_key(k, ctrl, shift),
             WinKind::Log | WinKind::Help => {
                 let len = if top == WinKind::Log {
@@ -1737,6 +1783,219 @@ impl App {
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// Rows of the Connections window: own tunnels, own sessions, then foreign.
+    fn connection_rows(&self) -> Vec<ConnRow> {
+        let now = crate::daemon::now();
+        let mut rows = Vec::new();
+        let mut tunnels: Vec<&TunnelStatus> = self.tunnels.values().filter(|t| t.phase.is_active()).collect();
+        tunnels.sort_by(|a, b| a.id.0.cmp(&b.id.0));
+        for t in tunnels {
+            rows.push(ConnRow {
+                target: t.target.clone(),
+                kind: format!("туннель {}", t.route),
+                auth: t
+                    .auth
+                    .as_ref()
+                    .map(|a| a.describe())
+                    .unwrap_or_else(|| t.phase.label().into()),
+                since: t.since,
+                age: now - t.since,
+                traffic: (t.phase == Phase::Up).then_some((t.bytes_read, t.bytes_written)),
+                pid: t.pid,
+                detail: match &t.last_error {
+                    Some(e) => format!("{}  ! {e}", t.route),
+                    None => t.route.clone(),
+                },
+                session: None,
+                foreign: false,
+            });
+        }
+        for s in self.sessions.iter().filter(|s| s.alive()) {
+            rows.push(ConnRow {
+                target: s.target.to_string(),
+                kind: "сессия в окне".into(),
+                auth: s.auth.as_ref().map(|a| a.describe()).unwrap_or_else(|| "вход…".into()),
+                since: s.started,
+                age: now - s.started,
+                traffic: None,
+                pid: s.pty.pid(),
+                detail: String::new(),
+                session: Some(s.id),
+                foreign: false,
+            });
+        }
+        let mut foreign: Vec<&crate::procscan::Foreign> = self.foreign.iter().collect();
+        foreign.sort_by_key(|f| f.started_at);
+        for f in foreign {
+            rows.push(ConnRow {
+                target: f.target.clone(),
+                kind: format!("{} (вне Scomber)", f.kind.label()),
+                auth: f.auth_guess.clone(),
+                since: f.started_at,
+                age: now - f.started_at,
+                traffic: Some((f.bytes_read, f.bytes_written)),
+                pid: Some(f.pid),
+                detail: f.command.clone(),
+                session: None,
+                foreign: true,
+            });
+        }
+        rows
+    }
+
+    fn connections_key(&mut self, k: KeyEvent) {
+        let rows = self.connection_rows();
+        let n = rows.len();
+        let w = self.windows.last_mut().expect("connections on top");
+        match k.code {
+            KeyCode::Up => w.sel = w.sel.saturating_sub(1),
+            KeyCode::Down => w.sel = (w.sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Home => w.sel = 0,
+            KeyCode::End => w.sel = n.saturating_sub(1),
+            KeyCode::Enter => {
+                if let Some(id) = rows.get(w.sel).and_then(|r| r.session)
+                    && let Some(i) = self.windows.iter().position(|w| w.kind == WinKind::Session(id))
+                {
+                    let w = self.windows.remove(i);
+                    self.windows.push(w);
+                    self.captured = true;
+                }
+            }
+            KeyCode::Insert => {
+                if let Some(r) = rows.get(w.sel) {
+                    self.add_to_library(&r.target.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The new-target form, filled in with an address seen somewhere.
+    fn add_to_library(&mut self, target: &str) {
+        let Ok(key) = target.parse::<TargetKey>() else { return };
+        if self.library.target(&key).is_some() {
+            return self.say(format!("{key} уже в библиотеке"));
+        }
+        self.open_form(FormKind::NewTarget);
+        if let Some(Dialog::Form { fields, focus, .. }) = self.dialogs.last_mut() {
+            if let Some(ed) = fields.get_mut(0).and_then(Field::editor) {
+                ed.set_text(&key.to_string());
+            }
+            *focus = 3;
+        }
+    }
+
+    fn audit_rows(&mut self) -> Vec<AuditLine> {
+        let fresh = self
+            .audit
+            .as_ref()
+            .is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(5));
+        if !fresh {
+            let rows = self
+                .db
+                .as_ref()
+                .and_then(|db| db.audit(crate::daemon::now()).ok())
+                .unwrap_or_default();
+            self.audit = Some((Instant::now(), rows));
+        }
+        let rows = &self.audit.as_ref().expect("audit").1;
+        let now = crate::daemon::now();
+        let limit = i64::from(self.settings.audit_unused_days) * 86_400;
+        let mut out = Vec::new();
+        let sum = |target: &str, bind: Option<&str>| -> Option<crate::db::AuditRow> {
+            let mut acc: Option<crate::db::AuditRow> = None;
+            for r in rows
+                .iter()
+                .filter(|r| r.target == target && (bind.is_none() || r.tunnel_bind.as_deref() == bind))
+            {
+                match &mut acc {
+                    None => acc = Some(r.clone()),
+                    Some(a) => {
+                        if r.last > a.last {
+                            a.last = r.last;
+                            if r.last_auth.is_some() {
+                                a.last_auth = r.last_auth.clone();
+                            }
+                        }
+                        a.count += r.count;
+                        a.seconds += r.seconds;
+                        a.failures += r.failures;
+                        a.foreign += r.foreign;
+                    }
+                }
+            }
+            acc
+        };
+        for t in self.library.targets() {
+            let key = t.key.to_string();
+            let total = sum(&key, None);
+            let unused = total.as_ref().is_none_or(|a| now - a.last >= limit);
+            if self.audit_unused_only && !unused {
+                continue;
+            }
+            out.push(AuditLine {
+                name: format!("▸ {key}"),
+                stats: total,
+                unused,
+                in_library: true,
+                target: key.clone(),
+            });
+            for tn in &t.tunnels {
+                let bind = tn.bind.to_string();
+                let st = sum(&key, Some(&bind));
+                let unused = st.as_ref().is_none_or(|a| now - a.last >= limit);
+                out.push(AuditLine {
+                    name: format!("  └ {}", tn.route()),
+                    stats: st,
+                    unused,
+                    in_library: true,
+                    target: key.clone(),
+                });
+            }
+        }
+        // Used, but not in the library.
+        let mut others: Vec<&str> = rows
+            .iter()
+            .map(|r| r.target.as_str())
+            .filter(|t| !self.library.targets().iter().any(|x| x.key.to_string() == *t))
+            .collect();
+        others.dedup();
+        if !self.audit_unused_only {
+            for t in others {
+                out.push(AuditLine {
+                    name: format!("? {t}"),
+                    stats: sum(t, None),
+                    unused: false,
+                    in_library: false,
+                    target: t.to_string(),
+                });
+            }
+        }
+        out
+    }
+
+    fn audit_key(&mut self, k: KeyEvent) {
+        let rows = self.audit_rows();
+        let n = rows.len();
+        let w = self.windows.last_mut().expect("audit on top");
+        match k.code {
+            KeyCode::Up => w.sel = w.sel.saturating_sub(1),
+            KeyCode::Down => w.sel = (w.sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Home => w.sel = 0,
+            KeyCode::End => w.sel = n.saturating_sub(1),
+            KeyCode::F(3) => {
+                self.audit_unused_only = !self.audit_unused_only;
+                w.sel = 0;
+            }
+            KeyCode::Insert => {
+                if let Some(r) = rows.get(w.sel).filter(|r| !r.in_library) {
+                    self.add_to_library(&r.target.clone());
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2261,6 +2520,13 @@ impl App {
                 "~Ctrl+V~ Вставить",
                 "~Shift+PgUp~ История",
             ],
+            (None, Some(WinKind::Connections)) => &[
+                "~Enter~ К сессии",
+                "~Ins~ В библиотеку",
+                "~Alt+3~ Соединения",
+                "~Esc~ Закрыть",
+            ],
+            (None, Some(WinKind::Audit)) => &["~F3~ Неиспользуемые", "~Ins~ В библиотеку", "~Esc~ Закрыть"],
             (None, Some(WinKind::Session(_))) => &[
                 "~Enter~ В сессию",
                 "~Esc~ Закрыть",
@@ -2337,7 +2603,7 @@ impl App {
                 .unwrap_or_else(|| "Сессия".into()),
             _ => w.title().to_string(),
         };
-        let inner = tv::frame(buf, r, &title, FrameKind::Window { active }, Some(w.number()), true);
+        let inner = tv::frame(buf, r, &title, FrameKind::Window { active }, w.number(), true);
         self.hits.push((r, Hit::WinBody(i)));
         self.hits.push((Rect::new(r.x, r.y, r.width, 1), Hit::WinTitle(i)));
         if active {
@@ -2345,6 +2611,176 @@ impl App {
             self.hits.push((Rect::new(r.right() - 5, r.y, 3, 1), Hit::WinZoom(i)));
         }
         match w.kind {
+            WinKind::Connections => {
+                let rows = self.connection_rows();
+                // Fixed: start 8, duration 9, pid 7 and the gaps; the rest is shared.
+                let flex = (inner.width as usize).saturating_sub(2 + 8 + 9 + 7 + 5);
+                let (wt, wk) = (flex * 30 / 100, flex * 36 / 100);
+                let wa = flex.saturating_sub(wt + wk);
+                let row_text = |a: &str, b: &str, c: &str, d: &str, e: &str, f: &str| {
+                    format!(
+                        "{} {} {} {:<8} {:>9} {:>7}",
+                        pad(a, wt),
+                        pad(b, wk),
+                        pad(c, wa),
+                        d,
+                        e,
+                        f
+                    )
+                };
+                let head = row_text("Цель", "Вид", "Вход", "Начало", "Длит.", "PID");
+                tv::text(
+                    buf,
+                    inner.x + 1,
+                    inner.y,
+                    &head,
+                    inner.width.saturating_sub(2),
+                    pal::WIN,
+                );
+                let list_h = inner.height.saturating_sub(4) as usize;
+                let sel = w.sel.min(rows.len().saturating_sub(1));
+                if rows.is_empty() {
+                    tv::text(
+                        buf,
+                        inner.x + 1,
+                        inner.y + 2,
+                        if !self.link.connected() {
+                            "Соединений нет. Соединения вне Scomber видит демон — он не запущен."
+                        } else if self.settings.scan_interval_secs == 0 {
+                            "Соединений нет. Поиск вне Scomber выключен (scan_interval_secs = 0)."
+                        } else {
+                            "Соединений нет."
+                        },
+                        inner.width.saturating_sub(2),
+                        pal::WIN_TEXT,
+                    );
+                }
+                let start = sel.saturating_sub(list_h.saturating_sub(1));
+                for (k, r) in rows.iter().enumerate().skip(start).take(list_h) {
+                    let y = inner.y + 1 + (k - start) as u16;
+                    let line = row_text(
+                        &r.target,
+                        &r.kind,
+                        &r.auth,
+                        &fmt_clock(r.since),
+                        &fmt_age(r.age),
+                        &r.pid.map(|p| p.to_string()).unwrap_or_default(),
+                    );
+                    let st = if k == sel {
+                        if active { pal::LIST_SEL } else { pal::LIST_SEL_OFF }
+                    } else if r.foreign {
+                        pal::DIM
+                    } else {
+                        pal::WIN_TEXT
+                    };
+                    tv::fill(buf, Rect::new(inner.x, y, inner.width, 1), " ", st);
+                    tv::text(buf, inner.x + 1, y, &line, inner.width.saturating_sub(2), st);
+                }
+                if let Some(r) = rows.get(sel) {
+                    let y = inner.bottom().saturating_sub(3);
+                    tv::fill(buf, Rect::new(inner.x, y, inner.width, 1), "─", pal::WIN_FRAME_OFF);
+                    let traffic = r
+                        .traffic
+                        .map(|(rd, wr)| format!("прочитано {}, записано {}", fmt_bytes(rd), fmt_bytes(wr)))
+                        .unwrap_or_default();
+                    tv::text(
+                        buf,
+                        inner.x + 1,
+                        y + 1,
+                        &traffic,
+                        inner.width.saturating_sub(2),
+                        pal::WIN_TEXT,
+                    );
+                    tv::text(
+                        buf,
+                        inner.x + 1,
+                        y + 2,
+                        &r.detail,
+                        inner.width.saturating_sub(2),
+                        pal::DIM,
+                    );
+                }
+            }
+            WinKind::Audit => {
+                let rows = self.audit_rows();
+                let days = self.settings.audit_unused_days;
+                // Fixed: last 16, count 5, time 9, failures 6 and the gaps.
+                let flex = (inner.width as usize).saturating_sub(2 + 16 + 5 + 9 + 6 + 5);
+                let wn = flex * 55 / 100;
+                let wa = flex.saturating_sub(wn);
+                let row_text = |a: &str, b: &str, c: &str, d: &str, e: &str, f: &str| {
+                    format!("{} {:<16} {:>5} {:>9} {} {:>6}", pad(a, wn), b, c, d, pad(e, wa), f)
+                };
+                let head = row_text(
+                    "Цель / туннель",
+                    "Последний раз",
+                    "Раз",
+                    "Время",
+                    "Последний вход",
+                    "Неудач",
+                );
+                tv::text(
+                    buf,
+                    inner.x + 1,
+                    inner.y,
+                    &head,
+                    inner.width.saturating_sub(2),
+                    pal::WIN,
+                );
+                let list_h = inner.height.saturating_sub(2) as usize;
+                let sel = w.sel.min(rows.len().saturating_sub(1));
+                let start = sel.saturating_sub(list_h.saturating_sub(1));
+                for (k, r) in rows.iter().enumerate().skip(start).take(list_h) {
+                    let y = inner.y + 1 + (k - start) as u16;
+                    let (last, count, time, auth, fails) = match &r.stats {
+                        None => (
+                            "никогда".to_string(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                        ),
+                        Some(a) => (
+                            fmt_unix(a.last),
+                            a.count.to_string(),
+                            fmt_age(a.seconds),
+                            a.last_auth.clone().map(|s| short_auth(&s)).unwrap_or_default(),
+                            if a.failures > 0 {
+                                a.failures.to_string()
+                            } else {
+                                String::new()
+                            },
+                        ),
+                    };
+                    let line = row_text(&r.name, &last, &count, &time, &auth, &fails);
+                    let st = if k == sel {
+                        if active { pal::LIST_SEL } else { pal::LIST_SEL_OFF }
+                    } else if r.unused && r.in_library {
+                        pal::BUSY
+                    } else if !r.in_library {
+                        pal::DIM
+                    } else {
+                        pal::WIN_TEXT
+                    };
+                    tv::fill(buf, Rect::new(inner.x, y, inner.width, 1), " ", st);
+                    tv::text(buf, inner.x + 1, y, &line, inner.width.saturating_sub(2), st);
+                }
+                let hint = if self.audit_unused_only {
+                    format!("Показаны цели без подключений {days}+ дней. F3 — все. Удалять — в Библиотеке.")
+                } else {
+                    format!(
+                        "Жёлтые — без подключений {days}+ дней. F3 — только они. «?» — не в библиотеке, Ins — добавить."
+                    )
+                };
+                tv::text(
+                    buf,
+                    inner.x + 1,
+                    inner.bottom().saturating_sub(1),
+                    &hint,
+                    inner.width.saturating_sub(2),
+                    pal::DIM,
+                );
+            }
             WinKind::Vault => {
                 let lines: Vec<(String, Style)> = if !self.link.connected() {
                     vec![(
@@ -2901,12 +3337,96 @@ impl App {
         })
     }
     #[cfg(test)]
+    pub(crate) fn set_db(&mut self, db: Db) {
+        self.db = Some(db);
+    }
+    #[cfg(test)]
     pub(crate) fn window_count(&self) -> usize {
         self.windows.len()
     }
     #[cfg(test)]
     pub(crate) fn library(&self) -> &Library {
         &self.library
+    }
+}
+
+/// One line of the Connections window.
+struct ConnRow {
+    target: String,
+    kind: String,
+    auth: String,
+    since: i64,
+    age: i64,
+    traffic: Option<(u64, u64)>,
+    pid: Option<u32>,
+    detail: String,
+    session: Option<u32>,
+    foreign: bool,
+}
+
+/// One line of the Audit window.
+struct AuditLine {
+    name: String,
+    stats: Option<crate::db::AuditRow>,
+    unused: bool,
+    in_library: bool,
+    target: String,
+}
+
+fn cut(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        s.chars().take(n.saturating_sub(1)).collect::<String>() + "…"
+    }
+}
+
+/// `s` cut or padded to exactly `n` display columns.
+fn pad(s: &str, n: usize) -> String {
+    let c = cut(s, n);
+    let w = tv::width(&c);
+    format!("{c}{}", " ".repeat(n.saturating_sub(w)))
+}
+
+fn fmt_clock(t: i64) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_opt(t, 0).single() {
+        Some(dt) if crate::daemon::now() - t < 86_400 => dt.format("%H:%M:%S").to_string(),
+        Some(dt) => dt.format("%d.%m %H:%M").to_string(),
+        None => "?".into(),
+    }
+}
+
+fn fmt_bytes(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 => format!("{:.1} ГБ", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => format!("{:.1} МБ", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => format!("{:.1} КБ", n as f64 / 1024.0),
+        n => format!("{n} Б"),
+    }
+}
+
+/// "publickey /home/u/.ssh/laba" → "ключ ~/.ssh/laba".
+fn short_auth(s: &str) -> String {
+    let (method, rest) = s.split_once(' ').unwrap_or((s, ""));
+    let home = std::env::var("HOME").unwrap_or_default();
+    let rest = if !home.is_empty() && rest.starts_with(&home) {
+        format!("~{}", &rest[home.len()..])
+    } else {
+        rest.to_string()
+    };
+    match method {
+        "publickey" => format!("ключ {rest}").trim().to_string(),
+        "password" => "пароль".into(),
+        "keyboard-interactive" => "пароль (k-i)".into(),
+        "unknown" => {
+            if rest.is_empty() {
+                "неизвестно".into()
+            } else {
+                rest
+            }
+        }
+        m => m.to_string(),
     }
 }
 
@@ -3027,7 +3547,7 @@ fn fmt_age(secs: i64) -> String {
 fn fmt_unix(t: i64) -> String {
     use chrono::TimeZone;
     match chrono::Local.timestamp_opt(t, 0).single() {
-        Some(dt) => dt.format("%d.%m.%Y %H:%M").to_string(),
+        Some(dt) => dt.format("%d.%m.%y %H:%M").to_string(),
         None => "?".into(),
     }
 }
@@ -3068,6 +3588,18 @@ pub fn help_text() -> &'static str {
   Ctrl+V, Shift+Ins   вставить        Shift+PgUp/PgDn  история
   Мышь                выделение; Shift+мышь, если программа на сервере
                       сама работает с мышью (mc, vim)
+
+~Соединения~ (Alt+3)
+  Свои туннели и сессии и ssh/scp/sftp/rsync/sshfs, запущенные вне
+  Scomber (их видит демон, раз в scan_interval_secs). Как вошло
+  чужое соединение, снаружи не узнать — показывается догадка.
+  Enter — к окну сессии, Ins — адрес в библиотеку.
+
+~Ревизия~ (Alt+4)
+  По каждой цели и туннелю: последний раз, сколько раз, общее время,
+  последний способ входа, неудачи. Жёлтые — не использовались
+  audit_unused_days дней; F3 — только они. Сам Scomber ничего не
+  удаляет. «?» — адреса, которых нет в библиотеке.
 
 ~Пароли~
   Если ключ не подошёл, ssh спросит пароль — окно поверх всего.

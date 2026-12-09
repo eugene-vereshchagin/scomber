@@ -11,6 +11,7 @@ pub mod library;
 pub mod model;
 pub mod paths;
 pub mod procnet;
+pub mod procscan;
 pub mod session;
 pub mod settings;
 pub mod sshlog;
