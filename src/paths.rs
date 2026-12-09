@@ -86,16 +86,6 @@ impl Paths {
     pub fn daemon_socket(&self) -> PathBuf {
         self.runtime_dir.join("daemon.sock")
     }
-
-    /// The legacy Tynec configuration, if the user still has it.
-    pub fn tynec_config() -> Option<PathBuf> {
-        let home = env::var_os("HOME").map(PathBuf::from)?;
-        let base = env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| home.join(".config"));
-        Some(base.join("tynec").join("config.json"))
-    }
 }
 
 /// Expand a leading `~/` with `$HOME`.

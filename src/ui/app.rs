@@ -37,7 +37,6 @@ use crate::tunnel::{Phase, TunnelId};
 pub enum Cmd {
     Quit,
     ReloadLibrary,
-    ImportHint,
     NewTarget,
     NewTunnel,
     Edit,
@@ -99,7 +98,6 @@ static MENUS: &[Menu] = &[
                 "Ctrl+L",
                 Cmd::ReloadLibrary,
             ),
-            item(tx!("~И~мпорт из Tynec…", "~I~mport from Tynec…"), "", Cmd::ImportHint),
             SEP,
             item(tx!("~Х~ранилище паролей…", "Password ~v~ault…"), "", Cmd::ShowVault),
             item(tx!("~З~аблокировать хранилище", "~L~ock vault"), "", Cmd::LockVault),
@@ -866,10 +864,6 @@ impl App {
                 }
                 Err(e) => self.alert(t!("Ошибка в библиотеке", "Library error"), &e.to_string()),
             },
-            Cmd::ImportHint => self.alert(
-                t!("Импорт из Tynec", "Import from Tynec"),
-                t!("Выполните в терминале:\n\n  scomber import-tynec --dry-run\n  scomber import-tynec\n\nScomber перечитает библиотеку сам.", "Run in a terminal:\n\n  scomber import-tynec --dry-run\n  scomber import-tynec\n\nScomber reloads the library by itself."),
-            ),
             Cmd::NewTarget => self.open_form(FormKind::NewTarget),
             Cmd::NewTunnel => match self.selected_row() {
                 Some(Row::Target(i) | Row::Tunnel(i, _)) => {
@@ -976,7 +970,7 @@ impl App {
             Cmd::SessionNewWindow => self.session_new_window(),
             Cmd::About => self.alert(
                 t!("О программе", "About"),
-                &tf!("Scomber {}\nМенеджер SSH-целей, туннелей и сессий.\n\nОснован на идеях Tynec (supporter-1161/tynec).", "Scomber {}\nSSH targets, tunnels and sessions manager.\n\nBased on the ideas of Tynec (supporter-1161/tynec).",
+                &tf!("Scomber {}\nМенеджер SSH-целей, туннелей и сессий.\n\nСпасибо Tynec за идею (supporter-1161/tynec).", "Scomber {}\nSSH targets, tunnels and sessions manager.\n\nThanks to Tynec for the idea (supporter-1161/tynec).",
                     env!("CARGO_PKG_VERSION")
                 ),
             ),
@@ -4194,8 +4188,8 @@ impl App {
                 list.x + 2,
                 list.y + 1,
                 t!(
-                    "Библиотека пуста. F7 — новая цель, или Файл → Импорт из Tynec.",
-                    "The library is empty. F7 adds a target, or File → Import from Tynec."
+                    "Библиотека пуста. F7 — новая цель, Alt+5 — кандидаты из истории.",
+                    "The library is empty. F7 adds a target, Alt+5 shows candidates from history."
                 ),
                 list.width.saturating_sub(3),
                 pal::LIST,

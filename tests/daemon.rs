@@ -1,4 +1,4 @@
-//! The daemon against the fake ssh. Each Tynec review bug has a test here.
+//! The daemon against the fake ssh. Each bug of DESIGN §10 has a test here.
 
 use std::fs;
 use std::net::TcpListener;

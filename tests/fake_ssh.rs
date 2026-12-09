@@ -76,7 +76,7 @@ fn fail_directive() {
 
 #[test]
 fn flood_fills_a_pipe_nobody_reads() {
-    // This is the failure mode of Tynec's review bug #3: stderr is a pipe
+    // This is the failure mode of DESIGN §10, bug 3: stderr is a pipe
     // nobody drains, so ssh blocks. The daemon tests will prove Scomber
     // drains it; here we only prove the fake really floods.
     let port = free_port();

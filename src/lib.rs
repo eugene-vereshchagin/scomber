@@ -8,7 +8,6 @@ pub mod candidates;
 pub mod daemon;
 pub mod db;
 pub mod fsutil;
-pub mod import_tynec;
 pub mod ipc;
 pub mod keys;
 pub mod knock;

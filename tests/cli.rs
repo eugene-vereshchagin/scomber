@@ -25,28 +25,17 @@ fn scomber_in(lang: &str, home: &Path, args: &[&str]) -> (bool, String) {
     (out.status.success(), text)
 }
 
-const TYNEC: &str = r#"{"refresh_interval_seconds": 60, "tunnels": [
-  {"name": "alpine_1", "server": "192.168.0.150", "local_port": 8081, "remote_host": "127.0.0.1",
-   "remote_port": 8080, "ssh_user": "root", "ssh_password": "hunter2"}]}"#;
-
 #[test]
-fn import_list_check_flow() {
+fn list_and_check_flow() {
     let home = tempfile::tempdir().unwrap();
-    let tynec = home.path().join(".config/tynec");
-    fs::create_dir_all(&tynec).unwrap();
-    fs::write(tynec.join("config.json"), TYNEC).unwrap();
     let library = home.path().join(".config/scomber/library.toml");
-
-    let (ok, out) = scomber(home.path(), &["import-tynec", "--dry-run"]);
-    assert!(ok, "{out}");
-    assert!(out.contains("+ цель    root@192.168.0.150"), "{out}");
-    assert!(out.contains("НЕ перенесён"), "{out}");
-    assert!(!library.exists(), "dry run must not write");
-
-    let (ok, out) = scomber(home.path(), &["import-tynec"]);
-    assert!(ok, "{out}");
-    let saved = fs::read_to_string(&library).unwrap();
-    assert!(!saved.contains("hunter2"));
+    fs::create_dir_all(library.parent().unwrap()).unwrap();
+    fs::write(
+        &library,
+        "[[target]]\nuser = \"root\"\nhost = \"192.168.0.150\"\ncomment = \"alpine_1\"\n\n\
+         [[target.tunnel]]\nkind = \"local\"\nbind = \"127.0.0.1:8081\"\ndest = \"127.0.0.1:8080\"\n",
+    )
+    .unwrap();
 
     let (ok, out) = scomber(home.path(), &["list"]);
     assert!(ok, "{out}");

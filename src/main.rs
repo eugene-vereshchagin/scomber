@@ -1,12 +1,10 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::Context;
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use scomber::daemon;
 use scomber::db::Db;
-use scomber::import_tynec;
 use scomber::ipc::{Client, DaemonStatus, Request, Response};
 use scomber::library::Library;
 use scomber::paths::Paths;
@@ -37,14 +35,6 @@ enum Command {
     List,
     /// Check library.toml and show every error with its line
     Check,
-    /// Bring tunnels over from Tynec's config.json (passwords are not imported)
-    ImportTynec {
-        /// Path to config.json; ~/.config/tynec/config.json by default
-        file: Option<PathBuf>,
-        /// Only show what would be added, write nothing
-        #[arg(long)]
-        dry_run: bool,
-    },
     /// Show where Scomber keeps its files
     Paths,
     /// Run the daemon in this terminal (for systemd: `scomber daemon`)
@@ -339,10 +329,6 @@ fn localize(cmd: clap::Command) -> clap::Command {
     for (name, about) in [
         ("list", "Показать цели и туннели с комментариями"),
         ("check", "Проверить library.toml и показать все ошибки с номерами строк"),
-        (
-            "import-tynec",
-            "Перенести туннели из config.json Tynec (пароли не переносятся)",
-        ),
         ("paths", "Показать, где Scomber хранит файлы"),
         (
             "daemon",
@@ -384,7 +370,7 @@ fn localize(cmd: clap::Command) -> clap::Command {
         });
     }
     let cmd = cmd.mut_subcommand("candidates", |s| s.mut_arg("all", |a| a.help("Показать и скрытые")));
-    let cmd = cmd.mut_subcommand("keys", |k| {
+    cmd.mut_subcommand("keys", |k| {
         let mut k = k
             .help_template("{about-with-newline}\nИспользование: {usage}\n\n{all-args}{after-help}")
             .subcommand_help_heading("Команды");
@@ -416,14 +402,6 @@ fn localize(cmd: clap::Command) -> clap::Command {
         })
         .mut_subcommand("revoke", |s| {
             s.mut_arg("yes", |a| a.help("Не спрашивать подтверждения"))
-        })
-    });
-    cmd.mut_subcommand("import-tynec", |s| {
-        s.mut_arg("file", |a| {
-            a.help("Путь к config.json; по умолчанию ~/.config/tynec/config.json")
-        })
-        .mut_arg("dry_run", |a| {
-            a.help("Только показать, что будет добавлено, ничего не записывая")
         })
     })
 }
@@ -667,44 +645,6 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             };
             println!("{}", expect_ok(c.request(&Request::Shutdown)?)?);
-            Ok(ExitCode::SUCCESS)
-        }
-        Some(Command::ImportTynec { file, dry_run }) => {
-            let file = file.or_else(Paths::tynec_config).context(t!(
-                "не удалось определить путь к config.json Tynec; укажите его явно",
-                "cannot find the Tynec config.json; give its path"
-            ))?;
-            let json = std::fs::read_to_string(&file)
-                .with_context(|| tf!("не удалось прочитать {}", "cannot read {}", file.display()))?;
-            let mut lib = Library::load(&library_path)?;
-            let report = import_tynec::import(&json, &mut lib)?;
-            for t in &report.targets_added {
-                println!("{}", tf!("+ цель    {t}", "+ target  {t}"));
-            }
-            for t in &report.tunnels_added {
-                println!("{}", tf!("+ туннель {t}", "+ tunnel  {t}"));
-            }
-            for s in &report.skipped {
-                println!("{}", tf!("= пропущено: {s}", "= skipped: {s}"));
-            }
-            for w in &report.warnings {
-                println!("! {w}");
-            }
-            if report.targets_added.is_empty() && report.tunnels_added.is_empty() {
-                println!("{}", tf!("Нечего добавлять.", "Nothing to add."));
-            } else if dry_run {
-                println!(
-                    "{}",
-                    tf!(
-                        "--dry-run: {} не изменён.",
-                        "--dry-run: {} not changed.",
-                        library_path.display()
-                    )
-                );
-            } else {
-                lib.save()?;
-                println!("{}", tf!("Записано в {}.", "Written to {}.", library_path.display()));
-            }
             Ok(ExitCode::SUCCESS)
         }
     }

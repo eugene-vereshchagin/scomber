@@ -2,7 +2,7 @@
 //!
 //! One actor loop holds all state; IPC connections and tunnel runners talk to
 //! it through channels. ssh processes are children of the daemon, so there is
-//! nothing to "adopt" after a restart (Tynec review bug #4) and no process is
+//! nothing to "adopt" after a restart (DESIGN §10, bug 4) and no process is
 //! left unseen (orphans): tunnels live exactly as long as the daemon.
 
 use std::collections::{BTreeMap, HashMap};

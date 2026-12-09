@@ -3,8 +3,8 @@
 //!
 //! A runner task owns the ssh child; nothing else touches it. The daemon
 //! learns what happens from [`Report`]s and stops the runner through a
-//! `watch` channel. This replaces Tynec's shared mutable status (review
-//! bugs #1, #2, #3).
+//! `watch` channel. This replaces a shared mutable status
+//! (DESIGN §10, bugs 1–3).
 
 use std::collections::VecDeque;
 use std::fmt;

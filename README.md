@@ -42,7 +42,7 @@ Design notes (in Russian): [docs/DESIGN.md](docs/DESIGN.md).
 ## Thanks
 
 The idea of a small TUI for SSH tunnels comes from [Tynec](https://github.com/supporter-1161/tynec).
-Scomber is a new program written from scratch; `scomber import-tynec` brings Tynec's tunnels over.
+Scomber is a new program written from scratch.
 
 ## License
 

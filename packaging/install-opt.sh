@@ -22,7 +22,11 @@ me=$(id -u)
 S=${SYSROOT:-}
 system=0
 { [ "$me" = 0 ] || [ -n "$S" ]; } && system=1
-owner=${SUDO_USER:-$(id -un)}
+# Owner of /opt/scomber: the sudo user, else whoever owns /opt (like the other /opt apps).
+owner=${SUDO_USER:-}
+if [ -z "$owner" ] || [ "$owner" = root ]; then
+    owner=$(stat -c %U /opt 2>/dev/null || id -un)
+fi
 owner_home=$(getent passwd "$owner" | cut -d: -f6)
 
 system_files() {

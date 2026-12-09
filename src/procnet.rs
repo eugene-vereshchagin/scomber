@@ -1,7 +1,7 @@
 //! Who listens on which TCP port, from `/proc` (Linux).
 //!
 //! Used to decide that a tunnel is ready only when *its own* ssh process
-//! listens on the bind port (Tynec review bug #5), and to name the process
+//! listens on the bind port (DESIGN §10, bug 5), and to name the process
 //! that already holds a port.
 
 use std::collections::HashSet;
