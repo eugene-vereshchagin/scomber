@@ -1,0 +1,680 @@
+//! `scomber daemon`: the only owner of tunnels.
+//!
+//! One actor loop holds all state; IPC connections and tunnel runners talk to
+//! it through channels. ssh processes are children of the daemon, so there is
+//! nothing to "adopt" after a restart (Tynec review bug #4) and no process is
+//! left unseen (orphans): tunnels live exactly as long as the daemon.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
+use crate::db::Db;
+use crate::fsutil;
+use crate::ipc::{DaemonStatus, Event, Request, Response, TunnelStatus};
+use crate::library::Library;
+use crate::paths::Paths;
+use crate::settings::Settings;
+use crate::tunnel::{self, Phase, Report, TunnelId, TunnelSpec};
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn log(level: &str, message: &str) {
+    eprintln!("{level}: {message}");
+}
+
+struct Entry {
+    /// What the library currently says (None: removed from the library).
+    configured: Option<TunnelSpec>,
+    /// What is running right now (None when stopped).
+    running: Option<TunnelSpec>,
+    status: TunnelStatus,
+    stop: Option<watch::Sender<bool>>,
+    task: Option<JoinHandle<()>>,
+    /// Open row in the sessions journal while the tunnel is up.
+    session: Option<i64>,
+}
+
+impl Entry {
+    fn spec(&self) -> &TunnelSpec {
+        self.running
+            .as_ref()
+            .or(self.configured.as_ref())
+            .expect("entry has a spec")
+    }
+}
+
+type Reply = oneshot::Sender<Response>;
+
+struct Daemon {
+    settings: Settings,
+    library_path: std::path::PathBuf,
+    library_error: Option<String>,
+    entries: BTreeMap<TunnelId, Entry>,
+    db: Option<Db>,
+    events: broadcast::Sender<Event>,
+    reports: mpsc::Sender<(TunnelId, Report)>,
+}
+
+impl Daemon {
+    fn emit_log(&self, level: &str, message: impl Into<String>) {
+        let message = message.into();
+        log(level, &message);
+        let _ = self.events.send(Event::Log {
+            level: level.into(),
+            message,
+            at: now(),
+        });
+    }
+
+    fn emit_tunnel(&self, id: &TunnelId) {
+        if let Some(e) = self.entries.get(id) {
+            let _ = self.events.send(Event::Tunnel(e.status.clone()));
+        }
+    }
+
+    fn blank_status(spec: &TunnelSpec) -> TunnelStatus {
+        TunnelStatus {
+            id: spec.id.clone(),
+            target: spec.target.to_string(),
+            route: spec.tunnel.route(),
+            comment: spec.tunnel.comment.clone(),
+            phase: Phase::Stopped,
+            pid: None,
+            since: now(),
+            auth: None,
+            last_error: None,
+            attempt: 0,
+            retry_at: None,
+            stale: None,
+            autostart: spec.tunnel.autostart,
+            bytes_read: 0,
+            bytes_written: 0,
+            stderr_bytes: 0,
+        }
+    }
+
+    /// Bring entries in line with library.toml. Running tunnels are never touched:
+    /// a changed or removed entry is only marked, the user decides when to restart.
+    fn reload(&mut self) -> Result<String, String> {
+        let library = match Library::load(&self.library_path) {
+            Ok(l) => l,
+            Err(e) => {
+                let msg = e.to_string();
+                self.library_error = Some(msg.clone());
+                self.emit_log("error", format!("библиотека не перечитана, работаю с прежней: {msg}"));
+                return Err(msg);
+            }
+        };
+        self.library_error = None;
+        let mut wanted: BTreeMap<TunnelId, TunnelSpec> = BTreeMap::new();
+        for t in library.targets() {
+            for tn in &t.tunnels {
+                let spec = TunnelSpec::from_library(t, tn);
+                wanted.insert(spec.id.clone(), spec);
+            }
+        }
+
+        let mut changed = Vec::new();
+        for (id, e) in self.entries.iter_mut() {
+            match wanted.remove(id) {
+                Some(spec) => {
+                    e.status.comment = spec.tunnel.comment.clone();
+                    e.status.autostart = spec.tunnel.autostart;
+                    e.status.stale = match &e.running {
+                        Some(r) if !r.same_connection(&spec) => {
+                            Some("параметры в библиотеке изменены — перезапустите туннель".into())
+                        }
+                        _ => None,
+                    };
+                    if e.running.is_none() {
+                        e.status.route = spec.tunnel.route();
+                    }
+                    e.configured = Some(spec);
+                }
+                None => {
+                    e.configured = None;
+                    e.status.stale = Some("туннель удалён из библиотеки — работает до остановки".into());
+                }
+            }
+            changed.push(id.clone());
+        }
+        // Forget stopped entries that left the library.
+        self.entries
+            .retain(|_, e| e.configured.is_some() || e.running.is_some());
+        let added = wanted.len();
+        for (id, spec) in wanted {
+            let status = Self::blank_status(&spec);
+            self.entries.insert(
+                id.clone(),
+                Entry {
+                    configured: Some(spec),
+                    running: None,
+                    status,
+                    stop: None,
+                    task: None,
+                    session: None,
+                },
+            );
+            changed.push(id);
+        }
+        for id in changed {
+            self.emit_tunnel(&id);
+        }
+        Ok(format!(
+            "библиотека перечитана: туннелей {}, новых {added}",
+            self.entries.len()
+        ))
+    }
+
+    /// `user@host#bind`, a local port, or a target that has exactly one tunnel.
+    fn resolve(&self, selector: &str) -> Result<TunnelId, String> {
+        let sel = selector.trim();
+        if self.entries.contains_key(&TunnelId(sel.to_string())) {
+            return Ok(TunnelId(sel.to_string()));
+        }
+        let matches: Vec<&TunnelId> = if let Ok(port) = sel.parse::<u16>() {
+            self.entries
+                .iter()
+                .filter(|(_, e)| e.spec().tunnel.bind.port == port)
+                .map(|(id, _)| id)
+                .collect()
+        } else {
+            self.entries
+                .iter()
+                .filter(|(_, e)| e.spec().target.to_string() == sel)
+                .map(|(id, _)| id)
+                .collect()
+        };
+        match matches.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => Err(format!("туннель «{sel}» не найден; см. scomber status")),
+            many => Err(format!(
+                "«{sel}» подходит к нескольким туннелям, уточните: {}",
+                many.iter().map(|i| i.0.as_str()).collect::<Vec<_>>().join(", ")
+            )),
+        }
+    }
+
+    fn start(&mut self, id: &TunnelId) -> Result<String, String> {
+        let settings = self.settings.clone();
+        let reports = self.reports.clone();
+        let e = self.entries.get_mut(id).ok_or("нет такого туннеля")?;
+        if e.running.is_some() {
+            return Err(format!("{id} уже {}", e.status.phase.label()));
+        }
+        let spec = e.configured.clone().ok_or("туннеля больше нет в библиотеке")?;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        e.task = Some(tokio::spawn(tunnel::run(spec.clone(), settings, stop_rx, reports)));
+        e.stop = Some(stop_tx);
+        e.status = TunnelStatus {
+            phase: Phase::Connecting,
+            ..Self::blank_status(&spec)
+        };
+        e.running = Some(spec);
+        self.emit_tunnel(id);
+        Ok(format!("{id}: запускается"))
+    }
+
+    fn stop(&mut self, id: &TunnelId) -> Result<String, String> {
+        let e = self.entries.get_mut(id).ok_or("нет такого туннеля")?;
+        match &e.stop {
+            Some(stop) if e.running.is_some() => {
+                let _ = stop.send(true);
+                e.status.phase = Phase::Stopping;
+                e.status.since = now();
+                self.emit_tunnel(id);
+                Ok(format!("{id}: останавливается"))
+            }
+            _ => {
+                if e.status.phase == Phase::Failed {
+                    e.status.phase = Phase::Stopped;
+                    e.status.since = now();
+                    self.emit_tunnel(id);
+                }
+                Err(format!("{id} не запущен"))
+            }
+        }
+    }
+
+    fn on_report(&mut self, id: TunnelId, report: Report) {
+        let Some(e) = self.entries.get_mut(&id) else { return };
+        let t = now();
+        let mut journal_end: Option<(i64, String)> = None;
+        let mut journal_start = false;
+        let mut log_line: Option<(&str, String)> = None;
+        match report {
+            Report::Knocking => {
+                e.status.phase = Phase::Knocking;
+                e.status.since = t;
+            }
+            Report::Connecting { pid } => {
+                e.status.phase = Phase::Connecting;
+                e.status.pid = Some(pid);
+                e.status.since = t;
+                e.status.retry_at = None;
+            }
+            Report::Up { pid, auth } => {
+                e.status.phase = Phase::Up;
+                e.status.pid = Some(pid);
+                e.status.since = t;
+                e.status.auth = auth.clone();
+                e.status.last_error = None;
+                journal_start = true;
+                let how = auth.map(|a| format!(", вход: {}", a.describe())).unwrap_or_default();
+                log_line = Some(("info", format!("{id}: работает (PID {pid}{how})")));
+            }
+            Report::Auth(auth) => {
+                log_line = Some(("info", format!("{id}: вход: {}", auth.describe())));
+                if let (Some(row), Some(db)) = (e.session, self.db.as_ref()) {
+                    let _ = db.conn().execute(
+                        "UPDATE sessions SET auth_method = ?1, auth_key = ?2, auth_key_fp = ?3 WHERE id = ?4",
+                        rusqlite::params![auth.method, auth.key, auth.fingerprint, row],
+                    );
+                }
+                e.status.auth = Some(auth);
+            }
+            Report::Io {
+                read,
+                written,
+                stderr_bytes,
+            } => {
+                e.status.bytes_read = read;
+                e.status.bytes_written = written;
+                e.status.stderr_bytes = stderr_bytes;
+            }
+            Report::Backoff {
+                reason,
+                retry_in,
+                attempt,
+            } => {
+                if let Some(s) = e.session.take() {
+                    journal_end = Some((s, reason.clone()));
+                }
+                e.status.phase = Phase::Backoff;
+                e.status.pid = None;
+                e.status.since = t;
+                e.status.attempt = attempt;
+                e.status.retry_at = Some(t + retry_in.as_secs() as i64);
+                e.status.last_error = Some(reason.clone());
+                log_line = Some((
+                    "error",
+                    format!(
+                        "{id}: соединение потеряно: {reason}; повтор через {} с (попытка {attempt})",
+                        retry_in.as_secs()
+                    ),
+                ));
+            }
+            Report::Finished { reason } => {
+                if let Some(s) = e.session.take() {
+                    journal_end = Some((s, reason.clone().unwrap_or_else(|| "остановлен пользователем".into())));
+                }
+                e.running = None;
+                e.stop = None;
+                e.task = None;
+                e.status.pid = None;
+                e.status.since = t;
+                e.status.retry_at = None;
+                // The running spec is gone; show what the library says now.
+                e.status.stale = None;
+                if let Some(spec) = &e.configured {
+                    e.status.route = spec.tunnel.route();
+                }
+                match reason {
+                    Some(r) => {
+                        e.status.phase = Phase::Failed;
+                        e.status.last_error = Some(r.clone());
+                        log_line = Some(("error", format!("{id}: {r}")));
+                    }
+                    None => {
+                        e.status.phase = Phase::Stopped;
+                        log_line = Some(("info", format!("{id}: остановлен")));
+                    }
+                }
+            }
+        }
+        if journal_start {
+            e.session = self.db.as_ref().and_then(|db| journal_open(db, &e.status).ok());
+        }
+        if let (Some((row, reason)), Some(db)) = (journal_end, self.db.as_ref()) {
+            let _ = journal_close(db, row, &reason, e.status.bytes_read, e.status.bytes_written);
+        }
+        let gone = e.running.is_none() && e.configured.is_none();
+        self.emit_tunnel(&id);
+        if gone {
+            self.entries.remove(&id);
+        }
+        if let Some((level, msg)) = log_line {
+            self.emit_log(level, msg);
+        }
+    }
+
+    fn status(&self) -> DaemonStatus {
+        DaemonStatus {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            library: self.library_path.display().to_string(),
+            library_error: self.library_error.clone(),
+            tunnels: self.entries.values().map(|e| e.status.clone()).collect(),
+        }
+    }
+
+    fn handle(&mut self, req: Request) -> Response {
+        let result = match req {
+            Request::Ping => Ok("pong".into()),
+            Request::Status => return Response::Status(self.status()),
+            Request::Reload => self.reload(),
+            Request::Up { selector } => self.resolve(&selector).and_then(|id| self.start(&id)),
+            Request::Down { selector } => self.resolve(&selector).and_then(|id| self.stop(&id)),
+            Request::Restart { .. } | Request::Subscribe | Request::Shutdown => {
+                unreachable!("handled by the main loop or the connection")
+            }
+        };
+        match result {
+            Ok(message) => Response::Ok { message },
+            Err(message) => Response::Error { message },
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        self.emit_log("info", "демон останавливается, туннели закрываются");
+        let mut tasks = Vec::new();
+        for e in self.entries.values_mut() {
+            if let Some(stop) = &e.stop {
+                let _ = stop.send(true);
+            }
+            if let Some(t) = e.task.take() {
+                tasks.push(t);
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            for t in tasks {
+                let _ = t.await;
+            }
+        })
+        .await;
+        if let Some(db) = &self.db {
+            let _ = db.conn().execute(
+                "UPDATE sessions SET ended_at = ?1, exit_reason = 'демон остановлен' WHERE ended_at IS NULL AND origin = 'own'",
+                [now()],
+            );
+        }
+    }
+}
+
+fn journal_open(db: &Db, s: &TunnelStatus) -> anyhow::Result<i64> {
+    let bind = s.id.0.split_once('#').map(|(_, b)| b.to_string());
+    let a = s.auth.as_ref();
+    db.conn().execute(
+        "INSERT INTO sessions(target, kind, tunnel_bind, origin, pid, started_at, auth_method, auth_key, auth_key_fp)
+         VALUES (?1, 'tunnel', ?2, 'own', ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            s.target,
+            bind,
+            s.pid,
+            s.since,
+            a.map(|a| a.method.clone()),
+            a.and_then(|a| a.key.clone()),
+            a.and_then(|a| a.fingerprint.clone()),
+        ],
+    )?;
+    Ok(db.conn().last_insert_rowid())
+}
+
+fn journal_close(db: &Db, row: i64, reason: &str, read: u64, written: u64) -> anyhow::Result<()> {
+    db.conn().execute(
+        "UPDATE sessions SET ended_at = ?1, exit_reason = ?2, bytes_read = ?3, bytes_written = ?4 WHERE id = ?5",
+        rusqlite::params![now(), reason, read as i64, written as i64, row],
+    )?;
+    Ok(())
+}
+
+enum Msg {
+    Request(Request, Reply),
+    Subscribe(oneshot::Sender<(DaemonStatus, broadcast::Receiver<Event>)>),
+    Shutdown(Reply),
+}
+
+/// Run the daemon in the foreground until SIGTERM/SIGINT or a Shutdown request.
+pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Result<()> {
+    fsutil::ensure_private_dir(&paths.runtime_dir)?;
+    // One daemon per user: an flock, released by the kernel even after a crash.
+    let lock_path = paths.runtime_dir.join("daemon.lock");
+    let lock = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .with_context(|| format!("не удалось создать {}", lock_path.display()))?
+    };
+    if lock.try_lock().is_err() {
+        anyhow::bail!("демон уже запущен ({})", lock_path.display());
+    }
+    let socket = paths.daemon_socket();
+    let _ = fs::remove_file(&socket);
+    let listener =
+        UnixListener::bind(&socket).with_context(|| format!("не удалось открыть сокет {}", socket.display()))?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+
+    let settings = Settings::load(&paths.settings_file())?;
+    let db = match Db::open(&paths.database_file()) {
+        Ok(db) => {
+            // Sessions left open by a crash.
+            let _ = db.conn().execute(
+                "UPDATE sessions SET ended_at = started_at, exit_reason = 'демон был прерван' WHERE ended_at IS NULL AND origin = 'own'",
+                [],
+            );
+            Some(db)
+        }
+        Err(e) => {
+            log("error", &format!("журнал недоступен, работаю без него: {e:#}"));
+            None
+        }
+    };
+    let (events, _) = broadcast::channel(1024);
+    let (reports_tx, mut reports_rx) = mpsc::channel(256);
+    let mut d = Daemon {
+        settings,
+        library_path,
+        library_error: None,
+        entries: BTreeMap::new(),
+        db,
+        events,
+        reports: reports_tx,
+    };
+    let _ = d.reload();
+    let autostart: Vec<TunnelId> = d
+        .entries
+        .iter()
+        .filter(|(_, e)| e.configured.as_ref().is_some_and(|s| s.tunnel.autostart))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in autostart {
+        let _ = d.start(&id);
+    }
+    d.emit_log(
+        "info",
+        format!("демон запущен, PID {}, сокет {}", std::process::id(), socket.display()),
+    );
+
+    let (msg_tx, mut msg_rx) = mpsc::channel::<Msg>(64);
+    let accept = tokio::spawn(accept_loop(listener, msg_tx));
+
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sighup = signal(SignalKind::hangup())?;
+    let mut restarts: Vec<TunnelId> = Vec::new();
+    let mut shutdown_reply: Option<Reply> = None;
+
+    loop {
+        tokio::select! {
+            Some((id, report)) = reports_rx.recv() => {
+                let finished = matches!(report, Report::Finished { .. });
+                d.on_report(id.clone(), report);
+                if finished && let Some(pos) = restarts.iter().position(|r| r == &id) {
+                    restarts.remove(pos);
+                    if let Err(e) = d.start(&id) {
+                        d.emit_log("error", format!("{id}: перезапуск не удался: {e}"));
+                    }
+                }
+            }
+            Some(msg) = msg_rx.recv() => match msg {
+                Msg::Request(Request::Restart { selector }, reply) => {
+                    // Stop now and start again when the runner reports Finished.
+                    let resp = match d.resolve(&selector) {
+                        Err(message) => Response::Error { message },
+                        Ok(id) if d.entries.get(&id).is_some_and(|e| e.running.is_some()) => match d.stop(&id) {
+                            Ok(_) => {
+                                restarts.push(id.clone());
+                                Response::Ok { message: format!("{id}: перезапускается") }
+                            }
+                            Err(message) => Response::Error { message },
+                        },
+                        Ok(id) => match d.start(&id) {
+                            Ok(message) => Response::Ok { message },
+                            Err(message) => Response::Error { message },
+                        },
+                    };
+                    let _ = reply.send(resp);
+                }
+                Msg::Request(req, reply) => {
+                    let _ = reply.send(d.handle(req));
+                }
+                Msg::Subscribe(reply) => {
+                    let _ = reply.send((d.status(), d.events.subscribe()));
+                }
+                Msg::Shutdown(reply) => {
+                    shutdown_reply = Some(reply);
+                    break;
+                }
+            },
+            _ = sighup.recv() => {
+                if let Ok(m) = d.reload() {
+                    d.emit_log("info", m);
+                }
+            }
+            _ = sigterm.recv() => break,
+            _ = sigint.recv() => break,
+        }
+    }
+
+    accept.abort();
+    d.shutdown().await;
+    let _ = fs::remove_file(&socket);
+    if let Some(reply) = shutdown_reply {
+        let _ = reply.send(Response::Ok {
+            message: "демон остановлен".into(),
+        });
+    }
+    drop(lock);
+    Ok(())
+}
+
+async fn accept_loop(listener: UnixListener, msg_tx: mpsc::Sender<Msg>) {
+    let my_uid = rustix::process::getuid().as_raw();
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        // The socket is 0600 already; the peer check also covers a mis-set mode.
+        match stream.peer_cred() {
+            Ok(cred) if cred.uid() == my_uid => {}
+            _ => continue,
+        }
+        tokio::spawn(serve(stream, msg_tx.clone()));
+    }
+}
+
+async fn serve(stream: UnixStream, msg_tx: mpsc::Sender<Msg>) {
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let req: Request = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = write_json(
+                    &mut write,
+                    &Response::Error {
+                        message: format!("непонятный запрос: {e}"),
+                    },
+                )
+                .await;
+                continue;
+            }
+        };
+        match req {
+            Request::Subscribe => {
+                let (tx, rx) = oneshot::channel();
+                if msg_tx.send(Msg::Subscribe(tx)).await.is_err() {
+                    return;
+                }
+                let Ok((status, mut events)) = rx.await else { return };
+                if write_json(&mut write, &Response::Status(status)).await.is_err() {
+                    return;
+                }
+                loop {
+                    match events.recv().await {
+                        Ok(ev) => {
+                            if write_json(&mut write, &Response::Event(ev)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            let ev = Event::Log {
+                                level: "warn".into(),
+                                message: format!("пропущено событий: {n}"),
+                                at: now(),
+                            };
+                            if write_json(&mut write, &Response::Event(ev)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+            }
+            Request::Shutdown => {
+                let (tx, rx) = oneshot::channel();
+                if msg_tx.send(Msg::Shutdown(tx)).await.is_err() {
+                    return;
+                }
+                if let Ok(resp) = rx.await {
+                    let _ = write_json(&mut write, &resp).await;
+                }
+                return;
+            }
+            other => {
+                let (tx, rx) = oneshot::channel();
+                if msg_tx.send(Msg::Request(other, tx)).await.is_err() {
+                    return;
+                }
+                let Ok(resp) = rx.await else { return };
+                if write_json(&mut write, &resp).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn write_json(w: &mut tokio::net::unix::OwnedWriteHalf, resp: &Response) -> std::io::Result<()> {
+    let mut s = serde_json::to_string(resp).map_err(std::io::Error::other)?;
+    s.push('\n');
+    w.write_all(s.as_bytes()).await
+}

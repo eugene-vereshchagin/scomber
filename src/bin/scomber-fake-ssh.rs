@@ -6,6 +6,7 @@
 //!
 //! * `delay=MS`       wait before opening ports (slow server)
 //! * `fail=MS`        after MS print an ssh-style error and exit 255, opening nothing
+//! * `deny`           fail authentication at once (`Permission denied (publickey).`)
 //! * `exit-after=MS`  open ports, then die after MS ("connection reset")
 //! * `flood`          after opening ports, write to stderr without end
 //! * `auth=publickey:PATH` / `auth=password` / `auth=keyboard-interactive`
@@ -65,16 +66,22 @@ fn main() {
         .map_or(destination.as_str(), |(_, h)| h)
         .to_string();
 
-    let log = |line: &str| {
-        if let Some(path) = &log_file
-            && let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path)
-        {
-            let _ = writeln!(f, "{line}");
+    // Like OpenSSH: debug output goes to the -E file if given, else to stderr.
+    let log = |line: &str| match &log_file {
+        Some(path) => {
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{line}");
+            }
         }
+        None => eprintln!("{line}"),
     };
 
     if let Some(d) = ms("delay") {
         thread::sleep(d);
+    }
+    if get("deny").is_some() {
+        eprintln!("{destination}: Permission denied (publickey).");
+        process::exit(255);
     }
     if let Some(d) = ms("fail") {
         thread::sleep(d);
