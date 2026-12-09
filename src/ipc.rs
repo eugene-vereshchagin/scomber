@@ -118,3 +118,45 @@ impl Client {
         Ok(serde_json::from_str(&buf)?)
     }
 }
+
+/// Connect to the daemon. With `autostart` a missing daemon is started in
+/// the background (log in the state dir). Returns the client and whether
+/// the daemon was started now.
+pub fn connect_or_spawn(
+    paths: &crate::paths::Paths,
+    library: &Path,
+    autostart: bool,
+) -> anyhow::Result<Option<(Client, bool)>> {
+    use anyhow::Context;
+    use std::os::unix::process::CommandExt;
+
+    let socket = paths.daemon_socket();
+    if let Ok(c) = Client::connect(&socket) {
+        return Ok(Some((c, false)));
+    }
+    if !autostart {
+        return Ok(None);
+    }
+    let exe = std::env::current_exe()?;
+    crate::fsutil::ensure_private_dir(&paths.state_dir)?;
+    let log_path = paths.state_dir.join("daemon.log");
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
+    std::process::Command::new(exe)
+        .arg("--library")
+        .arg(library)
+        .arg("daemon")
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .process_group(0)
+        .spawn()
+        .context("не удалось запустить демон")?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok(c) = Client::connect(&socket) {
+            return Ok(Some((c, true)));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    anyhow::bail!("демон не ответил за 5 с; см. {}", log_path.display())
+}

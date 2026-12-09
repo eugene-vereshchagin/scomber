@@ -334,6 +334,16 @@ impl Library {
         })
     }
 
+    /// An empty library bound to `path`, for when the file cannot be loaded.
+    pub fn empty(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            on_disk: None,
+            doc: NEW_FILE_HEADER.parse().expect("header parses"),
+            targets: Vec::new(),
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -558,25 +568,100 @@ impl Library {
         }
         self.commit(before)
     }
+
+    /// Change a target's address, keys, jump host and comment in place
+    /// (its tunnels and the user's formatting stay). Renaming is allowed.
+    pub fn update_target(&mut self, key: &TargetKey, new: &Target) -> Result<(), LibraryError> {
+        if &new.key != key && self.target(&new.key).is_some() {
+            return Err(LibraryError::Edit(format!("цель {} уже есть в библиотеке", new.key)));
+        }
+        let before = self.doc.clone();
+        let table = self.target_table_mut(key)?;
+        put(table, "user", Some(new.key.user.as_str().into()));
+        put(table, "host", Some(new.key.host.as_str().into()));
+        put(
+            table,
+            "port",
+            (new.key.port != DEFAULT_SSH_PORT).then(|| i64::from(new.key.port).into()),
+        );
+        let ids: toml_edit::Array = new.identity.iter().map(String::as_str).collect();
+        put(
+            table,
+            "identity",
+            (!new.identity.is_empty()).then_some(Value::Array(ids)),
+        );
+        put(
+            table,
+            "jump",
+            new.jump.as_deref().filter(|j| !j.is_empty()).map(Into::into),
+        );
+        put(
+            table,
+            "comment",
+            (!new.comment.is_empty()).then(|| comment_value(&new.comment)),
+        );
+        self.commit(before)
+    }
+
+    /// Replace one tunnel's settings in place.
+    pub fn replace_tunnel(&mut self, key: &TargetKey, bind: &Endpoint, new: &Tunnel) -> Result<(), LibraryError> {
+        let idx = self
+            .target(key)
+            .and_then(|t| t.tunnels.iter().position(|tn| &tn.bind == bind))
+            .ok_or_else(|| LibraryError::Edit(format!("у цели {key} нет туннеля {bind}")))?;
+        let before = self.doc.clone();
+        let table = self.target_table_mut(key)?;
+        let t = table["tunnel"]
+            .as_array_of_tables_mut()
+            .expect("validated")
+            .get_mut(idx)
+            .expect("validated");
+        fill_tunnel_table(t, new);
+        self.commit(before)
+    }
 }
 
 fn tunnel_table(t: &Tunnel) -> Table {
     let mut table = Table::new();
-    table.insert("kind", toml_edit::value(t.kind.as_str()));
-    table.insert("bind", toml_edit::value(t.bind.ssh_form()));
-    if let Some(d) = &t.dest {
-        table.insert("dest", toml_edit::value(d.ssh_form()));
+    fill_tunnel_table(&mut table, t);
+    table
+}
+
+/// Set `key` to `value` (or remove it), keeping the user's inline `# comment`
+/// and spacing around an existing value.
+fn put(table: &mut Table, key: &str, value: Option<Value>) {
+    match value {
+        None => {
+            table.remove(key);
+        }
+        Some(mut v) => match table.get_mut(key) {
+            // Replace the value inside the existing entry: the key keeps its
+            // spacing (`user    =`) and the value its `# comment`.
+            Some(item) => {
+                if let Some(old) = item.as_value() {
+                    *v.decor_mut() = old.decor().clone();
+                }
+                *item = Item::Value(v);
+            }
+            None => {
+                table.insert(key, Item::Value(v));
+            }
+        },
     }
-    if t.autostart {
-        table.insert("autostart", toml_edit::value(true));
-    }
-    if !t.reconnect {
-        table.insert("reconnect", toml_edit::value(false));
-    }
-    if !t.comment.is_empty() {
-        table.insert("comment", Item::Value(comment_value(&t.comment)));
-    }
-    if let Some(k) = &t.knock {
+}
+
+fn fill_tunnel_table(table: &mut Table, t: &Tunnel) {
+    put(table, "kind", Some(t.kind.as_str().into()));
+    put(table, "bind", Some(t.bind.ssh_form().into()));
+    put(table, "dest", t.dest.as_ref().map(|d| d.ssh_form().into()));
+    put(table, "autostart", t.autostart.then(|| true.into()));
+    put(table, "reconnect", (!t.reconnect).then(|| false.into()));
+    put(
+        table,
+        "comment",
+        (!t.comment.is_empty()).then(|| comment_value(&t.comment)),
+    );
+    let knock = t.knock.as_ref().map(|k| {
         let mut kt = toml_edit::InlineTable::new();
         kt.insert("host", k.host.as_str().into());
         let seq: toml_edit::Array = k.sequence.iter().map(|h| h.to_string()).collect();
@@ -587,9 +672,9 @@ fn tunnel_table(t: &Tunnel) -> Table {
         if k.wait_after_ms != Knock::DEFAULT_WAIT_AFTER_MS {
             kt.insert("wait_after_ms", i64::from(k.wait_after_ms).into());
         }
-        table.insert("knock", toml_edit::value(kt));
-    }
-    table
+        Value::InlineTable(kt)
+    });
+    put(table, "knock", knock);
 }
 
 /// Comments are free text and often multi-line: write them as `"""…"""`

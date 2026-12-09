@@ -71,8 +71,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
 
     match cli.command {
         None => {
-            eprintln!("Интерфейс появится на этапе 3. Сейчас доступны: list, check, import-tynec, paths (см. --help).");
-            Ok(ExitCode::from(2))
+            scomber::ui::run(paths, library_path)?;
+            Ok(ExitCode::SUCCESS)
         }
         Some(Command::Paths) => {
             println!("библиотека : {}", library_path.display());
@@ -240,37 +240,14 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 /// Connect to the daemon; with `autostart`, start it in the background first if needed.
 fn connect(paths: &Paths, autostart: bool, library: &std::path::Path) -> anyhow::Result<Option<Client>> {
-    let socket = paths.daemon_socket();
-    if let Ok(c) = Client::connect(&socket) {
-        return Ok(Some(c));
+    let r = scomber::ipc::connect_or_spawn(paths, library, autostart)?;
+    if let Some((_, true)) = &r {
+        eprintln!(
+            "(демон запущен в фоне, журнал: {})",
+            paths.state_dir.join("daemon.log").display()
+        );
     }
-    if !autostart {
-        return Ok(None);
-    }
-    let exe = std::env::current_exe()?;
-    scomber::fsutil::ensure_private_dir(&paths.state_dir)?;
-    let log_path = paths.state_dir.join("daemon.log");
-    let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
-    use std::os::unix::process::CommandExt;
-    std::process::Command::new(exe)
-        .arg("--library")
-        .arg(library)
-        .arg("daemon")
-        .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .process_group(0)
-        .spawn()
-        .context("не удалось запустить демон")?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        if let Ok(c) = Client::connect(&socket) {
-            eprintln!("(демон запущен в фоне, журнал: {})", log_path.display());
-            return Ok(Some(c));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    anyhow::bail!("демон не ответил за 5 с; см. {}", log_path.display())
+    Ok(r.map(|(c, _)| c))
 }
 
 fn status(c: &mut Client) -> anyhow::Result<DaemonStatus> {

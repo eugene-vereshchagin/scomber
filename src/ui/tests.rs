@@ -1,0 +1,473 @@
+//! TUI behaviour: keys, mouse, clipboard, dialogs, library edits, daemon link.
+
+use std::cell::RefCell;
+use std::fs;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+use super::app::App;
+use super::clipboard::Clipboard;
+use super::link::{DaemonLink, Update};
+use crate::ipc::{DaemonStatus, Event as DEvent, Request, Response, TunnelStatus};
+use crate::tunnel::{Phase, TunnelId};
+
+#[derive(Default)]
+struct Shared {
+    requests: Vec<Request>,
+    updates: Vec<Update>,
+    clipboard: Option<String>,
+    primary: Option<String>,
+}
+
+struct FakeLink(Rc<RefCell<Shared>>);
+impl DaemonLink for FakeLink {
+    fn request(&mut self, req: Request, _autostart: bool) -> Result<Response, String> {
+        self.0.borrow_mut().requests.push(req);
+        Ok(Response::Ok { message: "ok".into() })
+    }
+    fn poll(&mut self) -> Vec<Update> {
+        std::mem::take(&mut self.0.borrow_mut().updates)
+    }
+    fn connected(&self) -> bool {
+        true
+    }
+}
+
+struct FakeClip(Rc<RefCell<Shared>>);
+impl Clipboard for FakeClip {
+    fn set(&mut self, text: &str) -> Result<(), String> {
+        self.0.borrow_mut().clipboard = Some(text.into());
+        Ok(())
+    }
+    fn get(&mut self) -> Option<String> {
+        self.0.borrow().clipboard.clone()
+    }
+    fn get_primary(&mut self) -> Option<String> {
+        self.0.borrow().primary.clone()
+    }
+}
+
+const LIBRARY: &str = r#"# мои цели
+
+[[target]]
+user = "root"   # выравнивание моё
+host = "lab"
+comment = "Alpine в лаборатории"
+
+  [[target.tunnel]]
+  kind = "local"
+  bind = "18081"
+  dest = "127.0.0.1:8080"
+  comment = "метрики"
+
+[[target]]
+user = "karal"
+host = "vps178"
+port = 24896
+"#;
+
+struct T {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    app: App,
+    shared: Rc<RefCell<Shared>>,
+    term: Terminal<TestBackend>,
+}
+
+impl T {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.toml");
+        fs::write(&path, LIBRARY).unwrap();
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let app = App::new(
+            path.clone(),
+            None,
+            Box::new(FakeLink(shared.clone())),
+            Box::new(FakeClip(shared.clone())),
+        );
+        let term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut t = Self {
+            _dir: dir,
+            path,
+            app,
+            shared,
+            term,
+        };
+        t.draw();
+        t
+    }
+
+    fn draw(&mut self) -> String {
+        self.app.tick();
+        self.term.draw(|f| self.app.draw(f)).unwrap();
+        let buf = self.term.backend().buffer();
+        let mut s = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    fn key(&mut self, code: KeyCode) -> &mut Self {
+        self.mods(code, KeyModifiers::NONE)
+    }
+    fn mods(&mut self, code: KeyCode, m: KeyModifiers) -> &mut Self {
+        self.app.on_event(Event::Key(KeyEvent::new(code, m)));
+        self.draw();
+        self
+    }
+    fn typed(&mut self, s: &str) -> &mut Self {
+        for c in s.chars() {
+            self.app
+                .on_event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+        self.draw();
+        self
+    }
+    fn click(&mut self, x: u16, y: u16) -> &mut Self {
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            self.app.on_event(Event::Mouse(MouseEvent {
+                kind,
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+        self.draw();
+        self
+    }
+    fn file(&self) -> String {
+        fs::read_to_string(&self.path).unwrap()
+    }
+    fn find(&mut self, needle: &str) -> (u16, u16) {
+        let screen = self.draw();
+        for (y, line) in screen.lines().enumerate() {
+            if let Some(byte) = line.find(needle) {
+                return (line[..byte].chars().count() as u16, y as u16);
+            }
+        }
+        panic!("{needle:?} not on screen:\n{screen}");
+    }
+}
+
+fn status(id: &str, phase: Phase) -> TunnelStatus {
+    TunnelStatus {
+        id: TunnelId(id.into()),
+        target: "root@lab".into(),
+        route: "L 127.0.0.1:18081 → 127.0.0.1:8080".into(),
+        comment: "метрики".into(),
+        phase,
+        pid: Some(4242),
+        since: crate::daemon::now(),
+        auth: Some(crate::sshlog::AuthInfo {
+            method: "publickey".into(),
+            key: Some("/k/laba".into()),
+            key_type: Some("ED25519".into()),
+            fingerprint: None,
+            from_agent: false,
+        }),
+        last_error: None,
+        attempt: 0,
+        retry_at: None,
+        stale: None,
+        autostart: false,
+        bytes_read: 0,
+        bytes_written: 0,
+        stderr_bytes: 0,
+    }
+}
+
+const TUNNEL_ID: &str = "root@lab#127.0.0.1:18081";
+
+#[test]
+fn first_screen_is_turbo_vision_with_library() {
+    let mut t = T::new();
+    let s = t.draw();
+    let lines: Vec<&str> = s.lines().collect();
+    assert!(
+        lines[0].contains("Файл") && lines[0].contains("Цели") && lines[0].contains("Справка"),
+        "{s}"
+    );
+    assert!(
+        lines[1].starts_with("╔═[■]") && lines[1].contains(" Библиотека "),
+        "{s}"
+    );
+    assert!(s.contains("▸ root@lab") && s.contains("Alpine в лаборатории"), "{s}");
+    assert!(
+        s.contains("└ L 127.0.0.1:18081 → 127.0.0.1:8080") && s.contains("метрики"),
+        "{s}"
+    );
+    assert!(s.contains("▸ karal@vps178:24896"), "{s}");
+    assert!(s.contains("○ остановлен"), "{s}");
+    assert!(lines[29].contains("F4 Изменить"), "status line: {}", lines[29]);
+    assert!(s.contains("╔═[■]") && s.contains(" Журнал "), "log window below: {s}");
+}
+
+#[test]
+fn esc_cascade_then_quit_confirmation() {
+    let mut t = T::new();
+    assert_eq!(t.app.window_count(), 2, "library and log");
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app.window_count(), 1);
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app.window_count(), 0);
+    assert!(t.draw().contains('░'), "empty desktop pattern");
+    assert!(!t.app.quit);
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app.top_dialog_title().as_deref(), Some("Выход"));
+    // Esc on the dialog only closes it.
+    t.key(KeyCode::Esc);
+    assert!(t.app.top_dialog_title().is_none() && !t.app.quit);
+    t.key(KeyCode::Esc).key(KeyCode::Enter);
+    assert!(t.app.quit);
+}
+
+#[test]
+fn alt_x_works_in_russian_layout() {
+    let mut t = T::new();
+    t.mods(KeyCode::Char('ч'), KeyModifiers::ALT);
+    assert_eq!(t.app.top_dialog_title().as_deref(), Some("Выход"));
+}
+
+#[test]
+fn quit_dialog_mentions_running_tunnels_and_can_stop_them() {
+    let mut t = T::new();
+    t.shared
+        .borrow_mut()
+        .updates
+        .push(Update::Event(DEvent::Tunnel(status(TUNNEL_ID, Phase::Up))));
+    t.draw();
+    t.mods(KeyCode::Char('x'), KeyModifiers::ALT);
+    let s = t.draw();
+    assert!(s.contains("Работающие туннели (1) останутся в демоне"), "{s}");
+    t.typed("о"); // hotkey of «Остановить всё и выйти»
+    assert!(t.app.quit);
+    assert!(matches!(t.shared.borrow().requests.last(), Some(Request::Shutdown)));
+}
+
+#[test]
+fn space_on_tunnel_asks_daemon_and_live_status_is_shown() {
+    let mut t = T::new();
+    t.key(KeyCode::Down).key(KeyCode::Char(' '));
+    assert!(matches!(&t.shared.borrow().requests[..], [Request::Up { selector }] if selector == TUNNEL_ID));
+    t.shared.borrow_mut().updates.push(Update::Snapshot(DaemonStatus {
+        pid: 1,
+        version: "t".into(),
+        library: String::new(),
+        library_error: None,
+        tunnels: vec![status(TUNNEL_ID, Phase::Up)],
+    }));
+    let s = t.draw();
+    assert!(s.contains("● работает 00:00:0"), "{s}");
+    assert!(
+        s.contains("вход: ключ /k/laba (ED25519), PID 4242"),
+        "details pane: {s}"
+    );
+    // Now Space stops it.
+    t.key(KeyCode::Char(' '));
+    assert!(matches!(t.shared.borrow().requests.last(), Some(Request::Down { .. })));
+}
+
+#[test]
+fn edit_comment_keeps_file_formatting() {
+    let mut t = T::new();
+    t.key(KeyCode::F(4));
+    assert_eq!(t.app.top_dialog_title().as_deref(), Some("Цель root@lab"));
+    // Focus starts in the comment: go to its end and add a line.
+    t.mods(KeyCode::End, KeyModifiers::CONTROL)
+        .key(KeyCode::Enter)
+        .typed("Метрики на 8080, ходить через VPN");
+    t.key(KeyCode::F(2));
+    assert!(t.app.top_dialog_title().is_none(), "form closed");
+    let f = t.file();
+    assert!(f.contains("user = \"root\"   # выравнивание моё"), "{f}");
+    assert!(
+        f.contains("comment = \"\"\"\nAlpine в лаборатории\nМетрики на 8080, ходить через VPN\n\"\"\""),
+        "{f}"
+    );
+    assert!(f.starts_with("# мои цели"), "{f}");
+    assert!(
+        t.shared.borrow().requests.iter().any(|r| matches!(r, Request::Reload)),
+        "daemon told to reload"
+    );
+}
+
+#[test]
+fn new_target_validates_and_reports_in_form() {
+    let mut t = T::new();
+    t.key(KeyCode::F(7)).typed("-oProxyCommand=x@host").key(KeyCode::F(2));
+    let s = t.draw();
+    assert_eq!(
+        t.app.top_dialog_title().as_deref(),
+        Some("Новая цель"),
+        "form stays open"
+    );
+    assert!(s.contains("! поле user не может начинаться с «-»"), "{s}");
+    // Fix it: select all, type over.
+    t.mods(KeyCode::Char('a'), KeyModifiers::CONTROL)
+        .typed("admin@db.lan:2200");
+    t.key(KeyCode::Tab)
+        .key(KeyCode::Tab)
+        .key(KeyCode::Tab)
+        .typed("база заказов");
+    t.key(KeyCode::F(2));
+    assert!(t.app.top_dialog_title().is_none());
+    assert!(t.app.library().target(&"admin@db.lan:2200".parse().unwrap()).is_some());
+    assert!(t.file().contains("comment = \"база заказов\""), "{}", t.file());
+}
+
+#[test]
+fn form_labels_show_hotkeys_and_alt_jumps_to_field() {
+    let mut t = T::new();
+    t.key(KeyCode::F(4));
+    let s = t.draw();
+    assert!(s.contains("Цель — user@host") && !s.contains("~Ц~"), "{s}");
+    // Alt+К (Russian) jumps to «Ключи», typing goes there.
+    t.mods(KeyCode::Char('к'), KeyModifiers::ALT).typed("~/.ssh/laba");
+    t.key(KeyCode::F(2));
+    let tgt = t
+        .app
+        .library()
+        .target(&"root@lab".parse().unwrap())
+        .unwrap()
+        .identity
+        .clone();
+    assert_eq!(tgt, vec!["~/.ssh/laba".to_string()]);
+}
+
+#[test]
+fn new_tunnel_on_selected_target() {
+    let mut t = T::new();
+    t.key(KeyCode::End).key(KeyCode::Insert); // karal@vps178
+    assert_eq!(
+        t.app.top_dialog_title().as_deref(),
+        Some("Новый туннель для karal@vps178:24896")
+    );
+    t.typed("9000")
+        .key(KeyCode::Tab)
+        .typed("10.0.0.5:5432")
+        .key(KeyCode::F(2));
+    let tn = &t
+        .app
+        .library()
+        .target(&"karal@vps178:24896".parse().unwrap())
+        .unwrap()
+        .tunnels;
+    assert_eq!(tn.len(), 1);
+    assert_eq!(tn[0].route(), "L 127.0.0.1:9000 → 10.0.0.5:5432");
+}
+
+#[test]
+fn clipboard_copy_and_paste() {
+    let mut t = T::new();
+    t.mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(t.shared.borrow().clipboard.as_deref(), Some("root@lab"));
+    t.key(KeyCode::Down).mods(KeyCode::Char('c'), KeyModifiers::ALT);
+    assert_eq!(
+        t.shared.borrow().clipboard.as_deref(),
+        Some("ssh -N -L 127.0.0.1:18081:127.0.0.1:8080 root@lab")
+    );
+    // Ctrl+С in the Russian layout too.
+    t.key(KeyCode::Up).mods(KeyCode::Char('с'), KeyModifiers::CONTROL);
+    assert_eq!(t.shared.borrow().clipboard.as_deref(), Some("root@lab"));
+
+    // Paste into a form field, cut from it.
+    t.shared.borrow_mut().clipboard = Some("ops@gw.example".into());
+    t.key(KeyCode::F(7)).mods(KeyCode::Char('v'), KeyModifiers::CONTROL);
+    let s = t.draw();
+    assert!(s.contains("ops@gw.example"), "{s}");
+    t.mods(KeyCode::Char('a'), KeyModifiers::CONTROL)
+        .mods(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    assert_eq!(t.shared.borrow().clipboard.as_deref(), Some("ops@gw.example"));
+    // Middle click pastes the primary selection.
+    t.shared.borrow_mut().primary = Some("me@primary".into());
+    t.app.on_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Middle),
+        column: 10,
+        row: 10,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(t.draw().contains("me@primary"));
+}
+
+#[test]
+fn delete_tunnel_with_confirmation() {
+    let mut t = T::new();
+    t.key(KeyCode::Down).key(KeyCode::Delete);
+    assert_eq!(t.app.top_dialog_title().as_deref(), Some("Удаление"));
+    t.key(KeyCode::Enter); // focus is on «Отмена» by default
+    assert!(t.file().contains("18081"), "cancel keeps it");
+    t.key(KeyCode::Delete).typed("у");
+    assert!(!t.file().contains("18081"), "{}", t.file());
+}
+
+#[test]
+fn menus_open_with_alt_hotkeys_and_mouse() {
+    let mut t = T::new();
+    t.mods(KeyCode::Char('ц'), KeyModifiers::ALT);
+    let s = t.draw();
+    assert!(s.contains("Новая цель…") && s.contains("F7"), "{s}");
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.top_dialog_title().as_deref(), Some("Новая цель"));
+    t.key(KeyCode::Esc);
+
+    let (x, y) = t.find("Справка");
+    t.click(x, y);
+    let (x, y) = t.find("Клавиши");
+    t.click(x, y);
+    assert!(t.draw().contains("F10, Alt+буква"));
+}
+
+#[test]
+fn mouse_selects_and_double_click_toggles() {
+    let mut t = T::new();
+    let (x, y) = t.find("└ L 127.0.0.1:18081");
+    t.click(x, y).click(x, y);
+    assert!(matches!(t.shared.borrow().requests.last(), Some(Request::Up { selector }) if selector == TUNNEL_ID));
+}
+
+#[test]
+fn outside_edit_is_picked_up() {
+    let mut t = T::new();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(
+        &t.path,
+        LIBRARY.replace("Alpine в лаборатории", "Alpine после переезда"),
+    )
+    .unwrap();
+    let s = t.draw();
+    assert!(s.contains("Alpine после переезда"), "{s}");
+}
+
+#[test]
+fn broken_library_is_shown_and_never_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.toml");
+    fs::write(&path, "[[target]]\nuser = \"a\"\n").unwrap();
+    let shared = Rc::new(RefCell::new(Shared::default()));
+    let mut app = App::new(
+        path.clone(),
+        None,
+        Box::new(FakeLink(shared.clone())),
+        Box::new(FakeClip(shared)),
+    );
+    assert_eq!(app.top_dialog_title().as_deref(), Some("Библиотека не загружена"));
+    app.on_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    app.on_event(Event::Key(KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE)));
+    for c in "x@y".chars() {
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+    }
+    app.on_event(Event::Key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "[[target]]\nuser = \"a\"\n");
+}

@@ -13,3 +13,4 @@ pub mod procnet;
 pub mod settings;
 pub mod sshlog;
 pub mod tunnel;
+pub mod ui;

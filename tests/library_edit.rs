@@ -142,3 +142,35 @@ fn new_library_starts_with_explanatory_header() {
     assert_eq!(back.targets()[0].key.to_string(), "me@[::1]:2222");
     assert_eq!(back.targets()[0].tunnels[0].route(), "D 127.0.0.1:1080 (SOCKS)");
 }
+
+#[test]
+fn update_and_replace_keep_inline_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.toml");
+    fs::write(&path, HAND_WRITTEN).unwrap();
+    let mut lib = Library::load(&path).unwrap();
+    let root: TargetKey = "root@192.168.0.150".parse().unwrap();
+
+    let mut renamed = lib.target(&root).unwrap().clone();
+    renamed.key = "admin@192.168.0.150:2222".parse().unwrap();
+    renamed.identity = vec!["~/.ssh/laba".into()];
+    lib.update_target(&root, &renamed).unwrap();
+    let text = lib.render();
+    assert!(
+        text.contains("user    = \"admin\"            # выравнивание пробелами — тоже моё"),
+        "{text}"
+    );
+    assert!(text.contains("port = 2222"), "{text}");
+    assert!(text.contains("  # метрики"), "tunnel comment stays: {text}");
+
+    let key = renamed.key.clone();
+    let bind = Endpoint::parse("127.0.0.1:8081", None).unwrap();
+    let mut t = lib.target(&key).unwrap().tunnels[0].clone();
+    t.dest = Some(Endpoint::parse("127.0.0.1:9100", None).unwrap());
+    t.autostart = true;
+    t.comment = "node exporter".into();
+    lib.replace_tunnel(&key, &bind, &t).unwrap();
+    let back = lib.target(&key).unwrap().tunnels[0].clone();
+    assert_eq!(back, t);
+    assert!(lib.render().contains("  bind = \"127.0.0.1:8081\""), "{}", lib.render());
+}
