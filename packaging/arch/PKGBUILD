@@ -1,0 +1,43 @@
+# PKGBUILD for Scomber.
+# Before publishing to the AUR: set url and source to the published repository and
+# tag, then `updpkgsums` and `makepkg --printsrcinfo > .SRCINFO`.
+# Local test from this tree: SCOMBER_SRC=/path/to/repo makepkg -f
+pkgname=scomber
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='SSH targets, tunnels and sessions manager with a Turbo Vision style TUI'
+arch=('x86_64' 'aarch64')
+url='https://github.com/supporter-1161/tynec'
+license=('MIT')
+depends=('openssh' 'gcc-libs' 'glibc')
+optdepends=('wl-clipboard: clipboard on Wayland'
+            'xclip: clipboard on X11'
+            'age: open the vault without Scomber')
+makedepends=('cargo' 'git')
+options=('!lto')
+if [ -n "${SCOMBER_SRC:-}" ]; then
+    source=("$pkgname::git+file://$SCOMBER_SRC")
+else
+    source=("$pkgname::git+$url.git#tag=scomber-v$pkgver")
+fi
+sha256sums=('SKIP')
+
+prepare() {
+    cd "$pkgname/scomber"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+check() {
+    cd "$pkgname/scomber"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo test --release --locked --lib
+}
+
+package() {
+    cd "$pkgname/scomber"
+    export RUSTUP_TOOLCHAIN=stable
+    packaging/build.sh "$pkgdir"
+    # Arch keeps zsh completions in site-functions.
+    mv "$pkgdir/usr/share/zsh/vendor-completions" "$pkgdir/usr/share/zsh/site-functions"
+}

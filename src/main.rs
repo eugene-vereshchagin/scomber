@@ -107,6 +107,57 @@ pub fn cli_command() -> clap::Command {
     localize(Cli::command())
 }
 
+/// `dir/man/man1/*.1` (English), `dir/man/ru/man1/*.1`, `dir/completions/{scomber.bash,_scomber,scomber.fish}`.
+fn generate(dir: &std::path::Path) -> anyhow::Result<()> {
+    use scomber::i18n::{self, Lang};
+    for (lang, sub) in [(Lang::En, "man/man1"), (Lang::Ru, "man/ru/man1")] {
+        i18n::set(lang);
+        let out = dir.join(sub);
+        std::fs::create_dir_all(&out)?;
+        let root = cli_command()
+            .long_about(t!(
+                "Без команды открывается TUI в стиле Turbo Vision: библиотека целей и туннелей, журнал, \
+                 соединения, ревизия, кандидаты, ключи SSH, хранилище паролей и сессии во встроенных окнах. \
+                 F1 в TUI — справка по клавишам. Туннели держит демон пользователя (scomber daemon): он \
+                 запускается сам или как служба systemd --user (scomber.service).",
+                "Without a command it opens a Turbo Vision style TUI: the library of targets and tunnels, \
+                 the journal, connections, audit, candidates, SSH keys, the password vault and sessions in \
+                 built-in windows. F1 in the TUI shows the keys. Tunnels are kept by a user daemon \
+                 (scomber daemon): it starts by itself or as a systemd --user service (scomber.service)."
+            ))
+            .after_long_help(t!(
+                "ФАЙЛЫ\n  ~/.config/scomber/library.toml — цели и туннели (правится и руками)\n  \
+                 ~/.config/scomber/settings.toml — настройки (language = auto|ru|en и другие)\n  \
+                 ~/.local/state/scomber/scomber.db — журнал, ревизия, кандидаты; logs/ — логи ssh\n  \
+                 ~/.local/share/scomber/vault.age — пароли (age, открывается и `age -d`)\n  \
+                 $XDG_RUNTIME_DIR/scomber/daemon.sock — сокет демона\n\n\
+                 ОКРУЖЕНИЕ\n  SCOMBER_LANG=ru|en — язык; иначе language из settings.toml, иначе LANG.\n  \
+                 XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME, XDG_RUNTIME_DIR — где лежат файлы.\n\n\
+                 Точные пути показывает `scomber paths`.",
+                "FILES\n  ~/.config/scomber/library.toml — targets and tunnels (fine to edit by hand)\n  \
+                 ~/.config/scomber/settings.toml — settings (language = auto|ru|en and others)\n  \
+                 ~/.local/state/scomber/scomber.db — journal, audit, candidates; logs/ — ssh logs\n  \
+                 ~/.local/share/scomber/vault.age — passwords (age; `age -d` opens it too)\n  \
+                 $XDG_RUNTIME_DIR/scomber/daemon.sock — the daemon's socket\n\n\
+                 ENVIRONMENT\n  SCOMBER_LANG=ru|en — the language; otherwise language in settings.toml, otherwise LANG.\n  \
+                 XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME, XDG_RUNTIME_DIR — where the files are.\n\n\
+                 `scomber paths` shows the exact paths."
+            ));
+        clap_mangen::generate_to(root, &out)?;
+    }
+    i18n::set(Lang::En);
+    let out = dir.join("completions");
+    std::fs::create_dir_all(&out)?;
+    for shell in [
+        clap_complete::Shell::Bash,
+        clap_complete::Shell::Zsh,
+        clap_complete::Shell::Fish,
+    ] {
+        clap_complete::generate_to(shell, &mut cli_command(), "scomber", &out)?;
+    }
+    Ok(())
+}
+
 /// Answers that mean yes, in both languages.
 const YES: &[&str] = &["y", "Y", "yes", "д", "Д", "да"]; // i18n: data
 
@@ -392,6 +443,17 @@ fn main() -> ExitCode {
         }
     }
     choose_language();
+    // Packaging: `scomber __generate DIR` (not a visible command, not in completions).
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.len() == 3 && args[1] == "__generate" {
+        return match generate(std::path::Path::new(&args[2])) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("scomber: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let cli = match Cli::from_arg_matches(&cli_command().get_matches()) {
         Ok(c) => c,
         Err(e) => e.exit(),

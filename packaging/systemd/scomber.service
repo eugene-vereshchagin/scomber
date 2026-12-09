@@ -1,0 +1,20 @@
+# Scomber daemon as a systemd user service:
+#   systemctl --user enable --now scomber
+# Without it the daemon starts by itself on the first `scomber up` or TUI start.
+[Unit]
+Description=Scomber SSH tunnels daemon
+Documentation=man:scomber(1) man:scomber-daemon(1)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/scomber daemon
+# SIGHUP re-reads library.toml and settings.toml.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+# Tunnels that need a password ask through the TUI (scomber); the agent is used if
+# the session exports SSH_AUTH_SOCK into the user manager (most desktops do).
+
+[Install]
+WantedBy=default.target

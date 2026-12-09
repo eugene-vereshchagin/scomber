@@ -107,3 +107,20 @@ fn english_follows_the_locale_and_settings_override_it() {
     let en = run(&[("LANG", "ru_RU.UTF-8"), ("SCOMBER_LANG", "en")]);
     assert!(en.contains("has errors"), "SCOMBER_LANG beats settings: {en}");
 }
+
+#[test]
+fn packaging_generates_man_pages_in_both_languages_and_completions() {
+    let home = tempfile::tempdir().unwrap();
+    let out = home.path().join("gen");
+    let (ok, text) = scomber(home.path(), &["__generate", out.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    let en = std::fs::read_to_string(out.join("man/man1/scomber.1")).unwrap();
+    let ru = std::fs::read_to_string(out.join("man/ru/man1/scomber.1")).unwrap();
+    assert!(en.contains("Turbo Vision") && en.contains("FILES"), "{en}");
+    assert!(ru.contains("Turbo Vision") && ru.contains("ФАЙЛЫ"), "{ru}");
+    assert!(out.join("man/ru/man1/scomber-keys-revoke.1").is_file());
+    for f in ["scomber.bash", "_scomber", "scomber.fish"] {
+        let c = std::fs::read_to_string(out.join("completions").join(f)).unwrap();
+        assert!(c.contains("candidates") && !c.contains("generate"), "{f}");
+    }
+}
