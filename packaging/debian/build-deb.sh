@@ -18,7 +18,8 @@ CH
 cat > "$root/usr/share/doc/scomber/copyright" <<CR
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: scomber
-Source: https://github.com/supporter-1161/tynec
+Upstream-Contact: https://github.com/eugene-vereshchagin/scomber/issues
+Source: https://github.com/eugene-vereshchagin/scomber
 
 Files: *
 License: MIT
@@ -40,7 +41,7 @@ Recommends: wl-clipboard | xclip
 Suggests: age
 Section: net
 Priority: optional
-Homepage: https://github.com/supporter-1161/tynec
+Homepage: https://github.com/eugene-vereshchagin/scomber
 Description: SSH targets, tunnels and sessions manager with a Turbo Vision style TUI
  Scomber keeps a library of SSH targets and tunnels, brings tunnels up with a
  user daemon, opens sessions in TUI windows, keeps passwords in an encrypted

@@ -5,7 +5,8 @@ edition = "2024"
 rust-version = "1.89"
 description = "SSH targets, tunnels and sessions manager with a Turbo Vision style TUI"
 license = "MIT"
-readme = "../README.md"
+readme = "README.md"
+repository = "https://github.com/eugene-vereshchagin/scomber"
 default-run = "scomber"
 
 [[bin]]

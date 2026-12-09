@@ -33,9 +33,8 @@ gzip -9nf "$dest"/usr/share/man/man1/*.1 "$dest"/usr/share/man/ru/man1/*.1
 install -Dm644 "$gen/completions/scomber.bash" "$dest/usr/share/bash-completion/completions/scomber"
 install -Dm644 "$gen/completions/_scomber" "$dest/usr/share/zsh/vendor-completions/_scomber"
 install -Dm644 "$gen/completions/scomber.fish" "$dest/usr/share/fish/vendor_completions.d/scomber.fish"
-install -Dm644 ../docs/DESIGN-scomber.md "$dest/usr/share/doc/scomber/DESIGN.md"
-# The project declares MIT (pyproject.toml, Cargo.toml) but ships no LICENSE text yet.
-if [ -f ../LICENSE ]; then
-    install -Dm644 ../LICENSE "$dest/usr/share/licenses/scomber/LICENSE"
+install -Dm644 docs/DESIGN.md "$dest/usr/share/doc/scomber/DESIGN.md"
+if [ -f LICENSE ]; then
+    install -Dm644 LICENSE "$dest/usr/share/licenses/scomber/LICENSE"
 fi
 echo "staged in $dest"

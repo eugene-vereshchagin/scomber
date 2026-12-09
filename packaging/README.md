@@ -17,6 +17,3 @@ daemon outlives the TUI that started it.
 
 Man pages, completions, the icon, the .desktop entry and the unit come from the binary:
 `scomber __generate DIR`. Russian man pages go to `man/ru/man1`, so `man scomber` follows the locale.
-
-Before publishing anywhere: the project has no LICENSE text yet (MIT is only declared),
-and the PKGBUILD's `url`/`source` point at the upstream repository as a placeholder.
