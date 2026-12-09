@@ -31,6 +31,54 @@ pub enum Request {
     Reload,
     Subscribe,
     Shutdown,
+    /// From `scomber` run as ssh's askpass: answered with `Secret` or `Error`,
+    /// possibly after the user replied in the TUI.
+    Askpass {
+        token: String,
+        prompt: String,
+    },
+    /// A token for an ssh the TUI starts itself (session windows).
+    NewToken {
+        target: String,
+    },
+    DropToken {
+        token: String,
+    },
+    /// The user's reply to an `Event::Prompt`; `value: None` is a refusal.
+    Answer {
+        id: u64,
+        value: Option<String>,
+        remember: bool,
+    },
+    VaultStatus,
+    VaultCreate {
+        master: String,
+    },
+    VaultUnlock {
+        master: String,
+    },
+    VaultLock,
+    VaultRemove {
+        kind: crate::vault::EntryKind,
+        name: String,
+    },
+    VaultChangeMaster {
+        old: String,
+        new: String,
+    },
+}
+
+impl Request {
+    /// Requests whose content must never be logged.
+    pub fn has_secret(&self) -> bool {
+        matches!(
+            self,
+            Request::Answer { .. }
+                | Request::VaultCreate { .. }
+                | Request::VaultUnlock { .. }
+                | Request::VaultChangeMaster { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,10 +86,51 @@ pub enum Request {
 #[allow(clippy::large_enum_variant)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Response {
-    Ok { message: String },
-    Error { message: String },
+    Ok {
+        message: String,
+    },
+    Error {
+        message: String,
+    },
     Status(DaemonStatus),
     Event(Event),
+    /// Answer for askpass; printed to ssh, nowhere else.
+    Secret {
+        value: String,
+    },
+    Vault(VaultInfo),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VaultInfo {
+    pub exists: bool,
+    pub unlocked: bool,
+    /// Only while unlocked: what is stored (names, never secrets).
+    pub entries: Vec<VaultEntryInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VaultEntryInfo {
+    pub kind: crate::vault::EntryKind,
+    pub name: String,
+    pub added: i64,
+    pub used: Option<i64>,
+}
+
+/// ssh is waiting for the user.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PromptRequest {
+    pub id: u64,
+    /// `user@host[:port]` of the connection asking.
+    pub target: String,
+    /// `туннель L …` or `сессия`.
+    pub origin: String,
+    pub prompt: crate::askpass::Prompt,
+    /// ssh's own text.
+    pub text: String,
+    /// A saved secret did not work: say so.
+    pub retry: bool,
+    pub vault: VaultInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,7 +172,22 @@ pub struct TunnelStatus {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Event {
     Tunnel(TunnelStatus),
-    Log { level: String, message: String, at: i64 },
+    Log {
+        level: String,
+        message: String,
+        at: i64,
+    },
+    Prompt(PromptRequest),
+    /// The prompt was answered (here or in another window) or timed out.
+    PromptDone {
+        id: u64,
+    },
+    /// How a prompt for this token was answered: `vault` or `typed`.
+    Answered {
+        token: String,
+        source: String,
+    },
+    Vault(VaultInfo),
 }
 
 /// Synchronous client for the CLI.
@@ -94,8 +198,13 @@ pub struct Client {
 
 impl Client {
     pub fn connect(socket: &Path) -> std::io::Result<Self> {
+        Self::connect_timeout(socket, Some(Duration::from_secs(60)))
+    }
+
+    /// `read` bounds waiting for an answer (askpass waits for a person); `None`: no limit.
+    pub fn connect_timeout(socket: &Path, read: Option<Duration>) -> std::io::Result<Self> {
         let s = UnixStream::connect(socket)?;
-        s.set_read_timeout(Some(Duration::from_secs(60)))?;
+        s.set_read_timeout(read)?;
         Ok(Self {
             reader: BufReader::new(s.try_clone()?),
             writer: s,

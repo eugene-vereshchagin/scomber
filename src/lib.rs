@@ -1,5 +1,6 @@
 //! Scomber: SSH targets, tunnels and sessions manager.
 
+pub mod askpass;
 pub mod daemon;
 pub mod db;
 pub mod fsutil;
@@ -15,3 +16,4 @@ pub mod settings;
 pub mod sshlog;
 pub mod tunnel;
 pub mod ui;
+pub mod vault;

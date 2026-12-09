@@ -53,11 +53,13 @@ pub fn run(paths: Paths, library: PathBuf) -> anyhow::Result<()> {
         let _ = db.close_orphan_sessions(crate::daemon::now());
     }
     let log_dir = paths.ssh_log_dir();
+    let socket = paths.daemon_socket();
     let link = Box::new(link::RealLink::new(paths, library.clone()));
     let clipboard = Box::new(clipboard::SystemClipboard::new());
     let mut app = app::App::new(library, db, link, clipboard);
     app.settings = settings;
     app.log_dir = Some(log_dir);
+    app.socket = Some(socket);
 
     let mut terminal = ratatui::init();
     let kitty = terminal::supports_keyboard_enhancement().unwrap_or(false);

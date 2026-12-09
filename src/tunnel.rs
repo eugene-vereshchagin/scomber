@@ -72,14 +72,21 @@ impl TunnelSpec {
     }
 
     pub fn ssh_args(&self, settings: &Settings) -> Vec<String> {
+        self.ssh_args_with(settings, false)
+    }
+
+    /// `prompts`: ssh may ask (through Scomber's askpass) for a password,
+    /// a passphrase or an unknown host key; otherwise it fails instead of asking.
+    pub fn ssh_args_with(&self, settings: &Settings, prompts: bool) -> Vec<String> {
         let mut a: Vec<String> = Vec::new();
         let mut opt = |kv: String| {
             a.push("-o".into());
             a.push(kv);
         };
         opt("LogLevel=DEBUG1".into());
-        // No prompts until the askpass bridge exists (phase 4): fail with a clear message instead.
-        opt("BatchMode=yes".into());
+        if !prompts {
+            opt("BatchMode=yes".into());
+        }
         opt("ExitOnForwardFailure=yes".into());
         opt(format!("ConnectTimeout={}", settings.connect_timeout_secs));
         opt(format!("ServerAliveInterval={}", settings.keepalive_interval_secs));
@@ -235,9 +242,12 @@ enum Outcome {
     },
 }
 
+/// `askpass_env`: the [`crate::askpass::env`] for this tunnel's prompts; empty keeps ssh in batch mode.
 pub async fn run(
     spec: TunnelSpec,
     settings: Settings,
+    askpass_env: Vec<(String, String)>,
+    asking: Arc<std::sync::atomic::AtomicBool>,
     mut stop: watch::Receiver<bool>,
     tx: mpsc::Sender<(TunnelId, Report)>,
 ) {
@@ -257,7 +267,7 @@ pub async fn run(
             send(Report::Finished { reason: None }).await;
             return;
         }
-        let outcome = one_attempt(&spec, &settings, &mut stop, &tx).await;
+        let outcome = one_attempt(&spec, &settings, &askpass_env, &asking, &mut stop, &tx).await;
         let (reason, was_up, up_for) = match outcome {
             Outcome::Stopped => {
                 send(Report::Finished { reason: None }).await;
@@ -299,6 +309,8 @@ pub async fn run(
 async fn one_attempt(
     spec: &TunnelSpec,
     settings: &Settings,
+    askpass_env: &[(String, String)],
+    asking: &std::sync::atomic::AtomicBool,
     stop: &mut watch::Receiver<bool>,
     tx: &mpsc::Sender<(TunnelId, Report)>,
 ) -> Outcome {
@@ -338,8 +350,13 @@ async fn one_attempt(
     }
 
     let mut cmd = Command::new(&settings.ssh_program);
-    cmd.args(spec.ssh_args(settings))
-        .stdin(Stdio::null())
+    if askpass_env.is_empty() {
+        cmd.args(spec.ssh_args(settings));
+    } else {
+        cmd.args(spec.ssh_args_with(settings, true))
+            .envs(askpass_env.iter().cloned());
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -363,7 +380,7 @@ async fn one_attempt(
     };
 
     // ---- wait until the forward is really ours and listening ----
-    let deadline =
+    let mut deadline =
         Instant::now() + Duration::from_secs((settings.connect_timeout_secs + settings.ready_grace_secs).into());
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     loop {
@@ -381,6 +398,10 @@ async fn one_attempt(
                 let ready = if local { procnet::pid_listens_on(pid, bind.port) } else { log.lock().expect("log state").remote_up };
                 if ready {
                     break;
+                }
+                // The user is typing a password or checking a host key: that is not ssh being slow.
+                if asking.load(std::sync::atomic::Ordering::Acquire) {
+                    deadline = Instant::now() + Duration::from_secs(settings.ready_grace_secs.max(1).into());
                 }
                 if Instant::now() >= deadline {
                     terminate(&mut child, pid).await;

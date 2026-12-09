@@ -426,7 +426,9 @@ fn menus_open_with_alt_hotkeys_and_mouse() {
     t.click(x, y);
     let (x, y) = t.find("Клавиши");
     t.click(x, y);
-    assert!(t.draw().contains("F10, Alt+буква"));
+    assert!(t.draw().contains("на цели — сессия в окне"));
+    t.key(KeyCode::PageDown).key(KeyCode::PageDown);
+    assert!(t.draw().contains("F10, Alt+буква"), "{}", t.draw());
 }
 
 #[test]
@@ -588,4 +590,111 @@ fn f8_hands_ssh_to_the_whole_terminal() {
     let ex = t.app.take_exec().expect("exec requested");
     assert_eq!(ex.argv[1..], ["--", "root@lab"]);
     assert_eq!(ex.target.to_string(), "root@lab");
+}
+
+// ---- prompts and the vault (phase 4) ----
+
+fn prompt(id: u64, prompt: crate::askpass::Prompt, text: &str, vault: crate::ipc::VaultInfo) -> Update {
+    Update::Event(DEvent::Prompt(crate::ipc::PromptRequest {
+        id,
+        target: "root@lab".into(),
+        origin: "туннель 127.0.0.1:18081".into(),
+        prompt,
+        text: text.into(),
+        retry: false,
+        vault,
+    }))
+}
+
+fn pw(id: u64, vault: crate::ipc::VaultInfo) -> Update {
+    prompt(
+        id,
+        crate::askpass::Prompt::Password {
+            user: "root".into(),
+            host: "lab".into(),
+        },
+        "root@lab's password: ",
+        vault,
+    )
+}
+
+#[test]
+fn password_prompt_is_masked_and_remember_creates_the_vault() {
+    let mut t = T::new();
+    t.shared.borrow_mut().updates.push(pw(7, Default::default()));
+    t.draw();
+    assert_eq!(t.app.top_dialog_title().as_deref(), Some("Пароль для root@lab"));
+    t.typed("s3cr");
+    let s = t.draw();
+    assert!(s.contains("••••") && !s.contains("s3cr"), "{s}");
+    // Ctrl+C must not copy a password.
+    t.mods(KeyCode::Char('a'), KeyModifiers::CONTROL)
+        .mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(t.shared.borrow().clipboard, None);
+    t.key(KeyCode::F(2));
+    // «Запомнить» is on by default and there is no vault yet: create it first.
+    assert_eq!(t.app.top_dialog_title().as_deref(), Some("Новое хранилище"));
+    t.typed("мастер").key(KeyCode::Tab).typed("другой").key(KeyCode::F(2));
+    assert!(t.draw().contains("пароли не совпадают"));
+    t.mods(KeyCode::Char('a'), KeyModifiers::CONTROL)
+        .typed("мастер")
+        .key(KeyCode::F(2));
+    assert!(t.app.top_dialog_title().is_none());
+    let reqs = &t.shared.borrow().requests;
+    let ok = reqs.windows(2).any(|w| {
+        matches!(&w[0], Request::VaultCreate { master } if master == "мастер")
+            && matches!(&w[1], Request::Answer { id: 7, value: Some(v), remember: true } if v == "s3cr")
+    });
+    assert!(ok, "vault created, then the answer remembered: {reqs:?}");
+}
+
+#[test]
+fn esc_on_a_prompt_refuses_and_prompt_done_closes_it() {
+    let mut t = T::new();
+    let open = crate::ipc::VaultInfo {
+        exists: true,
+        unlocked: true,
+        entries: vec![],
+    };
+    t.shared.borrow_mut().updates.push(pw(1, open.clone()));
+    t.draw();
+    t.key(KeyCode::Esc);
+    assert!(matches!(
+        t.shared.borrow().requests.last(),
+        Some(Request::Answer { id: 1, value: None, .. })
+    ));
+    // Answered in another window: the dialog goes away by itself.
+    t.shared.borrow_mut().updates.push(pw(2, open));
+    t.draw();
+    assert!(t.app.top_dialog_title().is_some());
+    t.shared
+        .borrow_mut()
+        .updates
+        .push(Update::Event(DEvent::PromptDone { id: 2 }));
+    t.draw();
+    assert!(t.app.top_dialog_title().is_none());
+}
+
+#[test]
+fn host_key_prompt_shows_fingerprint_and_accepts_with_hotkey() {
+    let mut t = T::new();
+    let text = "The authenticity of host 'lab (192.0.2.1)' can't be established.\n\
+                ED25519 key fingerprint is SHA256:abcdef.\n\
+                Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
+    t.shared.borrow_mut().updates.push(prompt(
+        3,
+        crate::askpass::Prompt::HostKey {
+            host: "lab (192.0.2.1)".into(),
+            fingerprint: Some("SHA256:abcdef".into()),
+        },
+        text,
+        Default::default(),
+    ));
+    let s = t.draw();
+    assert_eq!(t.app.top_dialog_title().as_deref(), Some("Неизвестный ключ сервера"));
+    assert!(s.contains("SHA256:abcdef"), "{s}");
+    t.typed("д");
+    assert!(
+        matches!(t.shared.borrow().requests.last(), Some(Request::Answer { id: 3, value: Some(v), .. }) if v == "yes")
+    );
 }

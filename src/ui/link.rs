@@ -46,7 +46,8 @@ impl RealLink {
     }
 
     fn subscribe(&mut self) {
-        let Ok(mut sub) = Client::connect(&self.paths.daemon_socket()) else {
+        // An event stream may stay quiet for hours: no read timeout here.
+        let Ok(mut sub) = Client::connect_timeout(&self.paths.daemon_socket(), None) else {
             return;
         };
         let (tx, rx) = mpsc::channel();
@@ -96,6 +97,10 @@ impl DaemonLink for RealLink {
                 Ok(None) => return Err("демон не запущен".into()),
                 Err(e) => return Err(format!("{e:#}")),
             }
+        }
+        // Just started the daemon? Listen at once: its first event may be a question for us.
+        if self.events.is_none() {
+            self.next_try = std::time::Instant::now();
         }
         let client = self.client.as_mut().expect("connected");
         match client.request(&req) {

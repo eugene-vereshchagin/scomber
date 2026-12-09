@@ -183,6 +183,10 @@ pub fn is_noise(message: &str) -> bool {
 /// Pick the line that best explains why ssh exited.
 pub fn failure_reason<'a>(recent: impl DoubleEndedIterator<Item = &'a String>) -> Option<String> {
     let lines: Vec<&String> = recent.collect();
+    // Scomber's own askpass says best what was missing (a password, a host key decision).
+    if let Some(l) = lines.iter().rev().find(|l| l.starts_with("scomber: ")) {
+        return Some(l.trim_start_matches("scomber: ").trim().to_string());
+    }
     lines
         .iter()
         .rev()

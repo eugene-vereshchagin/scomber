@@ -47,7 +47,13 @@ fn nz(n: u16) -> NonZeroU16 {
 }
 
 impl Pty {
-    pub fn spawn(argv: &[String], rows: u16, cols: u16, scrollback: usize) -> anyhow::Result<Self> {
+    pub fn spawn(
+        argv: &[String],
+        env: &[(String, String)],
+        rows: u16,
+        cols: u16,
+        scrollback: usize,
+    ) -> anyhow::Result<Self> {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: rows.max(1),
@@ -59,6 +65,9 @@ impl Pty {
         let mut cmd = CommandBuilder::new(&argv[0]);
         cmd.args(&argv[1..]);
         cmd.env("TERM", "xterm-256color");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         if let Ok(dir) = std::env::current_dir() {
             cmd.cwd(dir);
         }
@@ -205,7 +214,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let mut p = Pty::spawn(&argv, 10, 40, 100).unwrap();
+        let mut p = Pty::spawn(&argv, &[], 10, 40, 100).unwrap();
         wait_for(&p, "10 40");
         p.resize(12, 50);
         p.write(b"hello\r");
@@ -229,7 +238,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let mut p = Pty::spawn(&argv, 5, 30, 0).unwrap();
+        let mut p = Pty::spawn(&argv, &[], 5, 30, 0).unwrap();
         wait_for(&p, "ready");
         assert_eq!(p.screen().callbacks().title.as_deref(), Some("remote title"));
         p.kill();

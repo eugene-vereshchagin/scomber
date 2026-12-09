@@ -22,8 +22,9 @@ use super::link::{DaemonLink, Update};
 use super::pty::Pty;
 use super::sessions::Session;
 use super::tv::{self, FrameKind, pal};
+use crate::askpass::Prompt;
 use crate::db::Db;
-use crate::ipc::{Event as DEvent, Request, Response, TunnelStatus};
+use crate::ipc::{Event as DEvent, PromptRequest, Request, Response, TunnelStatus, VaultInfo};
 use crate::library::{Library, LibraryError};
 use crate::model::{Endpoint, Target, TargetKey, Tunnel, TunnelKind};
 use crate::settings::Settings;
@@ -52,6 +53,8 @@ pub enum Cmd {
     CloseWindow,
     Help,
     About,
+    ShowVault,
+    LockVault,
     OpenSession,
     SessionFullTerminal,
     SessionNewWindow,
@@ -87,6 +90,9 @@ static MENUS: &[Menu] = &[
         items: &[
             item("~П~еречитать библиотеку", "Ctrl+L", Cmd::ReloadLibrary),
             item("~И~мпорт из Tynec…", "", Cmd::ImportHint),
+            SEP,
+            item("~Х~ранилище паролей…", "", Cmd::ShowVault),
+            item("~З~аблокировать хранилище", "", Cmd::LockVault),
             SEP,
             item("~В~ыход", "Alt+X", Cmd::Quit),
         ],
@@ -149,6 +155,7 @@ pub enum WinKind {
     Library,
     Log,
     Help,
+    Vault,
     /// An interactive session, by `Session::id`.
     Session(u32),
 }
@@ -170,6 +177,7 @@ impl Window {
             WinKind::Library => 1,
             WinKind::Log => 2,
             WinKind::Help => 3,
+            WinKind::Vault => 3,
             WinKind::Session(id) => (3 + id).min(9) as u8,
         }
     }
@@ -178,6 +186,7 @@ impl Window {
             WinKind::Library => "Библиотека",
             WinKind::Log => "Журнал",
             WinKind::Help => "Клавиши",
+            WinKind::Vault => "Хранилище паролей",
             WinKind::Session(_) => "Сессия",
         }
     }
@@ -239,6 +248,13 @@ enum FormKind {
     EditTarget(TargetKey),
     NewTunnel(TargetKey),
     EditTunnel(TargetKey, Endpoint),
+    /// ssh asks for a password, passphrase or something else.
+    Prompt(Box<PromptRequest>),
+    /// Master password: open the vault, or create it.
+    Master {
+        create: bool,
+    },
+    ChangeMaster,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +266,11 @@ enum Choice {
     Cancel,
     Ok,
     CloseSession(u32),
+    /// Host key: accept / refuse, by prompt id.
+    PromptYes(u64),
+    PromptNo(u64),
+    /// Remove the vault entry with this index in `App::vault.entries`.
+    VaultDelete(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -329,6 +350,11 @@ pub struct App {
     session_rect: Option<Rect>,
     /// A mouse press went to the remote program; its drag and release follow.
     mouse_to_remote: bool,
+    /// The daemon socket, for the askpass of session windows.
+    pub socket: Option<PathBuf>,
+    vault: VaultInfo,
+    /// An answer waiting for the vault to open, so it can be remembered.
+    pending_answer: Option<(u64, zeroize::Zeroizing<String>)>,
 }
 
 /// An ssh to run with the real terminal, Scomber suspended meanwhile.
@@ -380,6 +406,9 @@ impl App {
             dirty: true,
             session_rect: None,
             mouse_to_remote: false,
+            socket: None,
+            vault: VaultInfo::default(),
+            pending_answer: None,
         };
         app.open_window(WinKind::Log);
         app.open_window(WinKind::Library);
@@ -482,7 +511,8 @@ impl App {
             WinKind::Library if log_open => Rect::new(d.x, d.y, d.width, d.height.saturating_sub(log_h)),
             WinKind::Library => d,
             WinKind::Log => Rect::new(d.x, d.bottom().saturating_sub(log_h), d.width, log_h),
-            WinKind::Help => tv::centered(d, 64, 26),
+            WinKind::Help => tv::centered(d, 72, d.height),
+            WinKind::Vault => tv::centered(d, 84, 18),
             WinKind::Session(_) => Rect::new(
                 d.x,
                 d.y,
@@ -520,8 +550,35 @@ impl App {
                     let prefix = if level == "error" { "ОШИБКА: " } else { "" };
                     self.say(format!("{prefix}{message}"));
                 }
+                Update::Event(DEvent::Prompt(p)) => self.open_prompt(p),
+                Update::Event(DEvent::PromptDone { id }) => {
+                    self.dialogs.retain(|d| prompt_id(d) != Some(id));
+                    if self.pending_answer.as_ref().is_some_and(|(pid, _)| *pid == id) {
+                        self.pending_answer = None;
+                        self.dialogs.retain(|d| {
+                            !matches!(
+                                d,
+                                Dialog::Form {
+                                    kind: FormKind::Master { .. },
+                                    ..
+                                }
+                            )
+                        });
+                    }
+                }
+                Update::Event(DEvent::Answered { token, source }) => {
+                    if let Some(s) = self
+                        .sessions
+                        .iter()
+                        .find(|s| s.token.as_deref() == Some(token.as_str()))
+                    {
+                        s.set_password_from(self.db.as_ref(), &source);
+                    }
+                }
+                Update::Event(DEvent::Vault(v)) => self.vault = v,
                 Update::Disconnected => {
                     self.tunnels.clear();
+                    self.vault = VaultInfo::default();
                     self.say("связь с демоном потеряна");
                 }
             }
@@ -678,6 +735,13 @@ impl App {
             }
             Cmd::Help => self.open_window(WinKind::Help),
             Cmd::OpenSession => self.open_session(),
+            Cmd::ShowVault => {
+                self.open_window(WinKind::Vault);
+                if let Ok(Response::Vault(v)) = self.link.request(Request::VaultStatus, true) {
+                    self.vault = v;
+                }
+            }
+            Cmd::LockVault => self.daemon(Request::VaultLock, false),
             Cmd::SessionFullTerminal => {
                 if let Some(t) = self.selected_target() {
                     self.exec = Some(Exec { argv: self.ssh_argv(&t, None), target: t.key.clone() });
@@ -750,11 +814,29 @@ impl App {
         // Size of the window's inside; corrected on the first draw.
         let d = self.desktop();
         let (rows, cols) = (d.height.saturating_sub(2).max(1), d.width.saturating_sub(2).max(1));
-        match Pty::spawn(&argv, rows, cols, self.settings.session_scrollback) {
+        // Passwords and host keys through the daemon, like tunnels. Without a daemon ssh asks in the window.
+        let token = match &self.socket {
+            Some(sock) => match self.link.request(
+                Request::NewToken {
+                    target: t.key.to_string(),
+                },
+                true,
+            ) {
+                Ok(Response::Ok { message }) => Some((message, sock.clone())),
+                _ => None,
+            },
+            None => None,
+        };
+        let env = token
+            .as_ref()
+            .map(|(tok, sock)| crate::askpass::env(tok, sock))
+            .unwrap_or_default();
+        match Pty::spawn(&argv, &env, rows, cols, self.settings.session_scrollback) {
             Ok(pty) => {
                 self.say(format!("{}: сессия открыта", t.key));
-                self.sessions
-                    .push(Session::new(id, t.key.clone(), pty, log, self.db.as_ref()));
+                let mut s = Session::new(id, t.key.clone(), pty, log, self.db.as_ref());
+                s.token = token.map(|(tok, _)| tok);
+                self.sessions.push(s);
                 self.windows.push(Window {
                     kind: WinKind::Session(id),
                     rect: None,
@@ -846,6 +928,9 @@ impl App {
         if let Some(i) = self.session_index(id) {
             let mut s = self.sessions.remove(i);
             s.close(self.db.as_ref(), "окно закрыто");
+            if let Some(token) = s.token.take() {
+                let _ = self.link.request(Request::DropToken { token }, false);
+            }
         }
         self.windows.retain(|w| w.kind != WinKind::Session(id));
     }
@@ -1041,6 +1126,25 @@ impl App {
 
     fn open_form(&mut self, kind: FormKind) {
         let (title, fields, focus) = match &kind {
+            FormKind::Prompt(_) | FormKind::Master { .. } => return,
+            FormKind::ChangeMaster => (
+                "Сменить мастер-пароль".to_string(),
+                vec![
+                    Field::Input {
+                        label: "~Т~екущий мастер-пароль",
+                        ed: Editor::secret(),
+                    },
+                    Field::Input {
+                        label: "~Н~овый",
+                        ed: Editor::secret(),
+                    },
+                    Field::Input {
+                        label: "~П~овторите новый",
+                        ed: Editor::secret(),
+                    },
+                ],
+                0,
+            ),
             FormKind::NewTarget => (
                 "Новая цель".to_string(),
                 target_fields(&Target::new(TargetKey::new("", "", 22)), true),
@@ -1094,6 +1198,97 @@ impl App {
         let Some(Dialog::Form { kind, fields, .. }) = self.dialogs.last().cloned() else {
             return;
         };
+        let secret = |i: usize| match &fields[i] {
+            Field::Input { ed, .. } => zeroize::Zeroizing::new(ed.text().to_string()),
+            _ => zeroize::Zeroizing::new(String::new()),
+        };
+        let set_error = |app: &mut Self, e: String| {
+            if let Some(Dialog::Form { error, .. }) = app.dialogs.last_mut() {
+                *error = Some(e);
+            }
+        };
+        match &kind {
+            FormKind::Prompt(p) => {
+                let input = fields
+                    .iter()
+                    .position(|f| matches!(f, Field::Input { .. }))
+                    .expect("input");
+                let value = secret(input);
+                let remember = fields.iter().any(|f| matches!(f, Field::Check { on: true, .. }));
+                self.dialogs.pop();
+                if remember && !self.vault.unlocked {
+                    // Remember needs an open vault: ask for the master password first.
+                    self.pending_answer = Some((p.id, value));
+                    let create = !self.vault.exists;
+                    self.master_form(create);
+                } else {
+                    self.answer(p.id, Some(value.to_string()), remember);
+                }
+                return;
+            }
+            FormKind::Master { create } => {
+                let master = secret(1);
+                if master.is_empty() {
+                    return set_error(self, "пустой мастер-пароль".into());
+                }
+                if *create && *secret(2) != *master {
+                    return set_error(self, "пароли не совпадают".into());
+                }
+                let req = if *create {
+                    Request::VaultCreate {
+                        master: master.to_string(),
+                    }
+                } else {
+                    Request::VaultUnlock {
+                        master: master.to_string(),
+                    }
+                };
+                match self.link.request(req, true) {
+                    Ok(Response::Ok { message }) => {
+                        self.dialogs.pop();
+                        self.vault.unlocked = true;
+                        self.vault.exists = true;
+                        self.say(message);
+                        if let Some((id, value)) = self.pending_answer.take() {
+                            self.answer(id, Some(value.to_string()), true);
+                        }
+                        if let Ok(Response::Vault(v)) = self.link.request(Request::VaultStatus, false) {
+                            self.vault = v;
+                        }
+                    }
+                    Ok(Response::Error { message }) => set_error(self, message),
+                    Ok(_) => {}
+                    Err(e) => set_error(self, e),
+                }
+                return;
+            }
+            FormKind::ChangeMaster => {
+                let (old, new, again) = (secret(0), secret(1), secret(2));
+                if new.is_empty() {
+                    return set_error(self, "пустой мастер-пароль".into());
+                }
+                if *new != *again {
+                    return set_error(self, "новые пароли не совпадают".into());
+                }
+                match self.link.request(
+                    Request::VaultChangeMaster {
+                        old: old.to_string(),
+                        new: new.to_string(),
+                    },
+                    true,
+                ) {
+                    Ok(Response::Ok { message }) => {
+                        self.dialogs.pop();
+                        self.say(message);
+                    }
+                    Ok(Response::Error { message }) => set_error(self, message),
+                    Ok(_) => {}
+                    Err(e) => set_error(self, e),
+                }
+                return;
+            }
+            _ => {}
+        }
         let text = |i: usize| match &fields[i] {
             Field::Input { ed, .. } | Field::Area { ed, .. } => ed.text().trim_end().to_string(),
             _ => String::new(),
@@ -1110,6 +1305,7 @@ impl App {
         };
 
         let result: Result<(String, Option<Row>), String> = match &kind {
+            FormKind::Prompt(_) | FormKind::Master { .. } | FormKind::ChangeMaster => return,
             FormKind::NewTarget | FormKind::EditTarget(_) => (|| {
                 let key: TargetKey = text(0).trim().parse()?;
                 let identity: Vec<String> = text(1)
@@ -1197,7 +1393,23 @@ impl App {
     fn choose(&mut self, choice: Choice) {
         let Some(dialog) = self.dialogs.pop() else { return };
         match choice {
-            Choice::Cancel => {}
+            Choice::Cancel => {
+                self.dialogs.push(dialog);
+                self.dismiss_dialog();
+            }
+            Choice::PromptYes(id) => self.answer(id, Some("yes".into()), false),
+            Choice::PromptNo(id) => self.answer(id, None, false),
+            Choice::VaultDelete(i) => {
+                if let Some(e) = self.vault.entries.get(i).cloned() {
+                    self.daemon(
+                        Request::VaultRemove {
+                            kind: e.kind,
+                            name: e.name,
+                        },
+                        false,
+                    );
+                }
+            }
             Choice::Ok => {
                 if matches!(dialog, Dialog::Form { .. }) {
                     self.dialogs.push(dialog);
@@ -1238,6 +1450,147 @@ impl App {
                 self.clamp_selection();
             }
         }
+    }
+
+    /// ssh is waiting: a dialog on top of everything.
+    fn open_prompt(&mut self, p: PromptRequest) {
+        if self.dialogs.iter().any(|d| prompt_id(d) == Some(p.id)) {
+            return;
+        }
+        self.vault = p.vault.clone();
+        let id = p.id;
+        match &p.prompt {
+            Prompt::HostKey { .. } => {
+                let text = format!(
+                    "{} ({}) подключается к серверу, ключа которого ещё нет в known_hosts.\n\n{}\n\n\
+                     Сверьте отпечаток с тем, что показывает сервер (ssh-keygen -lf на нём).",
+                    p.target,
+                    p.origin,
+                    p.text.trim()
+                );
+                self.dialogs.push(Dialog::Ask {
+                    title: "Неизвестный ключ сервера".into(),
+                    text,
+                    buttons: vec![
+                        ("~Д~оверять", Choice::PromptYes(id)),
+                        ("~О~тказать", Choice::PromptNo(id)),
+                    ],
+                    focus: 1,
+                    target: None,
+                });
+            }
+            prompt => {
+                let (title, label, secret, rememberable) = match prompt {
+                    Prompt::Password { .. } => (format!("Пароль для {}", p.target), "~П~ароль", true, true),
+                    Prompt::Passphrase { key } => (format!("Ключ {key}"), "~П~арольная фраза", true, true),
+                    _ => (format!("{} спрашивает", p.target), "~О~твет", false, false),
+                };
+                let mut fields = vec![Field::Note(format!("{} · {}", p.target, p.origin))];
+                for l in p.text.trim().lines() {
+                    fields.push(Field::Note(l.to_string()));
+                }
+                if p.retry {
+                    fields.push(Field::Note("Сохранённый пароль не подошёл — введите верный.".into()));
+                }
+                let focus = fields.len();
+                fields.push(Field::Input {
+                    label,
+                    ed: if secret { Editor::secret() } else { Editor::single("") },
+                });
+                if rememberable {
+                    let state = match (p.vault.exists, p.vault.unlocked) {
+                        (false, _) => "будет создано, спросим мастер-пароль",
+                        (true, false) => "заблокировано, спросим мастер-пароль",
+                        (true, true) => "открыто",
+                    };
+                    fields.push(Field::Check {
+                        label: "Запомнить в хранилище Scomber",
+                        on: !p.retry,
+                    });
+                    fields.push(Field::Note(format!("  хранилище: {state}")));
+                }
+                self.dialogs.push(Dialog::Form {
+                    kind: FormKind::Prompt(Box::new(p)),
+                    title,
+                    fields,
+                    focus,
+                    error: None,
+                });
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn answer(&mut self, id: u64, value: Option<String>, remember: bool) {
+        match self.link.request(Request::Answer { id, value, remember }, false) {
+            Ok(Response::Ok { message }) => self.say(message),
+            Ok(Response::Error { message }) => self.say(format!("ОШИБКА: {message}")),
+            Ok(_) => {}
+            Err(e) => self.say(format!("ОШИБКА: {e}")),
+        }
+    }
+
+    /// Esc or «Отмена»: close the top dialog; a question from ssh gets a refusal.
+    fn dismiss_dialog(&mut self) {
+        let Some(d) = self.dialogs.pop() else { return };
+        match d {
+            Dialog::Form {
+                kind: FormKind::Prompt(p),
+                ..
+            } => self.answer(p.id, None, false),
+            Dialog::Form {
+                kind: FormKind::Master { .. },
+                ..
+            } => {
+                // No vault after all: the answer still goes to ssh, just not remembered.
+                if let Some((id, value)) = self.pending_answer.take() {
+                    self.answer(id, Some(value.to_string()), false);
+                }
+            }
+            Dialog::Ask { buttons, .. } => {
+                if let Some(id) = buttons.iter().find_map(|(_, c)| match c {
+                    Choice::PromptNo(id) => Some(*id),
+                    _ => None,
+                }) {
+                    self.answer(id, None, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn master_form(&mut self, create: bool) {
+        let mut fields = vec![
+            Field::Note(if create {
+                "Хранилище паролей ещё не создано. Придумайте мастер-пароль:".into()
+            } else {
+                "Мастер-пароль хранилища Scomber:".into()
+            }),
+            Field::Input {
+                label: "~М~астер-пароль",
+                ed: Editor::secret(),
+            },
+        ];
+        if create {
+            fields.push(Field::Input {
+                label: "~П~овторите",
+                ed: Editor::secret(),
+            });
+            fields.push(Field::Note(
+                "Забытый мастер-пароль не восстановить: хранилище — файл age.".into(),
+            ));
+        }
+        self.dialogs.push(Dialog::Form {
+            kind: FormKind::Master { create },
+            title: if create {
+                "Новое хранилище".into()
+            } else {
+                "Хранилище".into()
+            },
+            fields,
+            focus: 1,
+            error: None,
+        });
     }
 
     fn quit_now(&mut self) {
@@ -1361,6 +1714,7 @@ impl App {
         };
         match top {
             WinKind::Session(_) => {}
+            WinKind::Vault => self.vault_key(k),
             WinKind::Library => self.library_key(k, ctrl, shift),
             WinKind::Log | WinKind::Help => {
                 let len = if top == WinKind::Log {
@@ -1383,6 +1737,34 @@ impl App {
                     _ => {}
                 }
             }
+        }
+    }
+
+    fn vault_key(&mut self, k: KeyEvent) {
+        let n = self.vault.entries.len();
+        let w = self.windows.last_mut().expect("vault on top");
+        match k.code {
+            KeyCode::Up => w.sel = w.sel.saturating_sub(1),
+            KeyCode::Down => w.sel = (w.sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Enter if !self.vault.unlocked => {
+                let create = !self.vault.exists;
+                self.master_form(create);
+            }
+            KeyCode::F(4) if self.vault.exists => self.open_form(FormKind::ChangeMaster),
+            KeyCode::Delete if self.vault.unlocked => {
+                let i = w.sel;
+                if let Some(e) = self.vault.entries.get(i) {
+                    let text = format!("Удалить из хранилища {} для {}?", e.kind.label(), e.name);
+                    self.dialogs.push(Dialog::Ask {
+                        title: "Удаление".into(),
+                        text,
+                        buttons: vec![("~У~далить", Choice::VaultDelete(i)), ("Отмена", Choice::Cancel)],
+                        focus: 1,
+                        target: None,
+                    });
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1477,7 +1859,7 @@ impl App {
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         if k.code == KeyCode::Esc {
-            self.dialogs.pop();
+            self.dismiss_dialog();
             return;
         }
         let mut clip_out: Option<String> = None;
@@ -1554,6 +1936,8 @@ impl App {
                             let multi = ed.multiline;
                             match k.code {
                                 KeyCode::Char(c) if ctrl => match latin(c) {
+                                    // A password never goes to the clipboard.
+                                    'c' | 'x' if ed.masked => {}
                                     'c' => clip_out = ed.selected_text(),
                                     'x' => clip_out = ed.cut(),
                                     'v' => paste_in = true,
@@ -1562,7 +1946,7 @@ impl App {
                                 },
                                 KeyCode::Char(_) if alt => {}
                                 KeyCode::Char(c) => ed.insert(&c.to_string()),
-                                KeyCode::Insert if ctrl => clip_out = ed.selected_text(),
+                                KeyCode::Insert if ctrl && !ed.masked => clip_out = ed.selected_text(),
                                 KeyCode::Insert if shift => paste_in = true,
                                 KeyCode::Delete if shift => clip_out = ed.cut(),
                                 KeyCode::Backspace => ed.backspace(),
@@ -1961,6 +2345,79 @@ impl App {
             self.hits.push((Rect::new(r.right() - 5, r.y, 3, 1), Hit::WinZoom(i)));
         }
         match w.kind {
+            WinKind::Vault => {
+                let lines: Vec<(String, Style)> = if !self.link.connected() {
+                    vec![(
+                        "Демон не запущен: хранилище открывает он. Поднимите любой туннель или сессию.".into(),
+                        pal::WIN_TEXT,
+                    )]
+                } else if !self.vault.exists {
+                    vec![
+                        ("Хранилища ещё нет.".into(), pal::WIN_TEXT),
+                        (
+                            "Enter — создать. Или отметьте «Запомнить», когда ssh спросит пароль.".into(),
+                            pal::WIN_TEXT,
+                        ),
+                    ]
+                } else if !self.vault.unlocked {
+                    vec![
+                        ("Хранилище заблокировано.".into(), pal::WIN_TEXT),
+                        (
+                            "Enter — открыть мастер-паролем, F4 — сменить мастер-пароль.".into(),
+                            pal::WIN_TEXT,
+                        ),
+                    ]
+                } else if self.vault.entries.is_empty() {
+                    vec![("Хранилище открыто и пусто.".into(), pal::WIN_TEXT)]
+                } else {
+                    let mut v = vec![(
+                        format!("{:<22} {:<36} {:<17} {}", "Что", "Для", "Добавлен", "Использован"),
+                        pal::WIN,
+                    )];
+                    for e in &self.vault.entries {
+                        v.push((
+                            format!(
+                                "{:<22} {:<36} {:<17} {}",
+                                e.kind.label(),
+                                e.name,
+                                fmt_unix(e.added),
+                                e.used.map(fmt_unix).unwrap_or_else(|| "—".into())
+                            ),
+                            pal::WIN_TEXT,
+                        ));
+                    }
+                    v
+                };
+                let sel = w.sel.min(self.vault.entries.len().saturating_sub(1)) + 1;
+                for (k, (line, st)) in lines.iter().take(inner.height.saturating_sub(1) as usize).enumerate() {
+                    let st = if self.vault.unlocked && !self.vault.entries.is_empty() && k == sel {
+                        if active { pal::LIST_SEL } else { pal::LIST_SEL_OFF }
+                    } else {
+                        *st
+                    };
+                    tv::text(
+                        buf,
+                        inner.x + 1,
+                        inner.y + k as u16,
+                        line,
+                        inner.width.saturating_sub(2),
+                        st,
+                    );
+                }
+                let hint = if self.vault.unlocked {
+                    "Del — удалить запись, F4 — сменить мастер-пароль, Файл → Заблокировать"
+                } else {
+                    ""
+                };
+                tv::text(
+                    buf,
+                    inner.x + 1,
+                    inner.bottom().saturating_sub(1),
+                    hint,
+                    inner.width.saturating_sub(2),
+                    pal::DIM,
+                );
+            }
             WinKind::Session(id) => {
                 let Some(si) = self.session_index(id) else { return };
                 let s = &mut self.sessions[si];
@@ -2395,6 +2852,7 @@ impl App {
                 let y = r.y + (li - ed.scroll_row) as u16;
                 let mut x = r.x;
                 for (ci, ch) in line.chars().enumerate().skip(ed.scroll_col) {
+                    let ch = if ed.masked { '•' } else { ch };
                     let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1) as u16;
                     if x + cw > r.right() {
                         break;
@@ -2417,6 +2875,7 @@ impl App {
                 .chars()
                 .skip(ed.scroll_col)
                 .take(c.saturating_sub(ed.scroll_col))
+                .map(|ch| if ed.masked { '•' } else { ch })
                 .collect();
             let x = r.x + tv::width(&prefix) as u16;
             let y = r.y + (l - ed.scroll_row) as u16;
@@ -2448,6 +2907,20 @@ impl App {
     #[cfg(test)]
     pub(crate) fn library(&self) -> &Library {
         &self.library
+    }
+}
+
+fn prompt_id(d: &Dialog) -> Option<u64> {
+    match d {
+        Dialog::Form {
+            kind: FormKind::Prompt(p),
+            ..
+        } => Some(p.id),
+        Dialog::Ask { buttons, .. } => buttons.iter().find_map(|(_, c)| match c {
+            Choice::PromptNo(id) => Some(*id),
+            _ => None,
+        }),
+        _ => None,
     }
 }
 
@@ -2595,6 +3068,13 @@ pub fn help_text() -> &'static str {
   Ctrl+V, Shift+Ins   вставить        Shift+PgUp/PgDn  история
   Мышь                выделение; Shift+мышь, если программа на сервере
                       сама работает с мышью (mc, vim)
+
+~Пароли~
+  Если ключ не подошёл, ssh спросит пароль — окно поверх всего.
+  «Запомнить» кладёт пароль или фразу ключа в хранилище (age,
+  мастер-пароль); дальше ssh получает его сам. Новый ключ сервера —
+  окно с отпечатком: Доверять / Отказать.
+  Файл → Хранилище паролей: Del удалить, F4 сменить мастер-пароль
 
 ~Окна~
   F10, Alt+буква      меню (работает и в русской раскладке)

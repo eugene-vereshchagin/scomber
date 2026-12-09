@@ -34,6 +34,8 @@ pub struct Session {
     pub sel: Option<Sel>,
     /// Mouse selection in progress (anchor).
     pub selecting: Option<(u16, u16)>,
+    /// askpass token registered with the daemon.
+    pub token: Option<String>,
 }
 
 impl Session {
@@ -55,6 +57,7 @@ impl Session {
             started,
             sel: None,
             selecting: None,
+            token: None,
         }
     }
 
@@ -250,6 +253,16 @@ impl Session {
         None
     }
 
+    /// The password for this session came from the vault or was typed.
+    pub fn set_password_from(&self, db: Option<&Db>, source: &str) {
+        if let (Some(db), Some(row)) = (db, self.journal) {
+            let _ = db.conn().execute(
+                "UPDATE sessions SET password_from = ?1 WHERE id = ?2",
+                rusqlite::params![source, row],
+            );
+        }
+    }
+
     pub fn close(&mut self, db: Option<&Db>, reason: &str) {
         if self.ended.is_none() {
             self.pty.kill();
@@ -304,7 +317,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let pty = Pty::spawn(&argv, 5, 60, 0).unwrap();
+        let pty = Pty::spawn(&argv, &[], 5, 60, 0).unwrap();
         let key: TargetKey = "root@lab".parse().unwrap();
         let mut s = Session::new(1, key, pty, Some(log.clone()), Some(&db));
         let end = Instant::now() + Duration::from_secs(5);

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Context;
+use clap::CommandFactory;
 use clap::{Parser, Subcommand};
 
 use scomber::daemon;
@@ -55,6 +56,16 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    // Run by ssh as SSH_ASKPASS: one argument, the prompt; the token says it is ours.
+    if std::env::var_os(scomber::askpass::TOKEN_ENV).is_some() {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let [prompt] = args.as_slice()
+            && !prompt.starts_with('-')
+            && Cli::command().find_subcommand(prompt).is_none()
+        {
+            return ExitCode::from(scomber::askpass::run_client(prompt) as u8);
+        }
+    }
     let cli = Cli::parse();
     match run(cli) {
         Ok(code) => code,

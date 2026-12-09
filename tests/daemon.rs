@@ -79,7 +79,18 @@ impl Env {
     }
 
     fn client(&self) -> Client {
-        Client::connect(&self.socket()).unwrap()
+        // A busy machine (parallel tests) can refuse a connection for a moment.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match Client::connect(&self.socket()) {
+                Ok(c) => return c,
+                Err(e) if Instant::now() < deadline => {
+                    let _ = e;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("cannot connect to the daemon: {e}\n{}", self.daemon_log()),
+            }
+        }
     }
 
     fn ask(&self, req: Request) -> Response {
@@ -465,4 +476,200 @@ fn selector_errors_are_helpful() {
 
 fn rusqlite_open(path: &Path) -> rusqlite::Connection {
     rusqlite::Connection::open(path).unwrap()
+}
+
+// ---- phase 4: askpass, prompts, vault ----
+
+use scomber::askpass::Prompt;
+use scomber::ipc::{Event, PromptRequest};
+
+/// A TUI stand-in: subscribed, reads prompts.
+fn subscriber(env: &Env) -> Client {
+    let mut c = env.client();
+    assert!(matches!(c.request(&Request::Subscribe).unwrap(), Response::Status(_)));
+    c
+}
+
+fn next_prompt(c: &mut Client) -> PromptRequest {
+    loop {
+        match c.read_response().unwrap() {
+            Response::Event(Event::Prompt(p)) => return p,
+            _ => continue,
+        }
+    }
+}
+
+fn journal(env: &Env) -> Vec<(String, Option<String>, Option<String>)> {
+    let db = rusqlite::Connection::open(env.home.join(".local/state/scomber/scomber.db")).unwrap();
+    let mut st = db
+        .prepare("SELECT target, auth_method, password_from FROM sessions WHERE kind = 'tunnel' ORDER BY id")
+        .unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn password_without_tui_fails_with_a_clear_reason() {
+    let port = free_port();
+    let env = Env::new(&library(&[(port, "")]), "password=s3cr", "");
+    env.ok(Request::Up {
+        selector: port.to_string(),
+    });
+    let t = env.wait_phase(&port.to_string(), Phase::Failed);
+    let err = t.last_error.unwrap();
+    assert!(
+        err.contains("нужен пароль") && err.contains("откройте Scomber"),
+        "{err}"
+    );
+}
+
+#[test]
+fn typed_password_reaches_ssh_and_is_remembered_in_the_vault() {
+    let port = free_port();
+    let env = Env::new(&library(&[(port, "")]), "password=s3cr", "");
+    let mut tui = subscriber(&env);
+    env.ok(Request::Up {
+        selector: port.to_string(),
+    });
+    let p = next_prompt(&mut tui);
+    assert_eq!(
+        p.prompt,
+        Prompt::Password {
+            user: "root".into(),
+            host: "lab".into()
+        }
+    );
+    assert_eq!(p.target, "root@lab");
+    assert!(!p.vault.exists && !p.retry);
+
+    // Remember needs a vault: create it, then answer.
+    env.ok(Request::VaultCreate {
+        master: "мастер".into(),
+    });
+    env.ok(Request::Answer {
+        id: p.id,
+        value: Some("s3cr".into()),
+        remember: true,
+    });
+    let t = env.wait_phase(&port.to_string(), Phase::Up);
+    assert_eq!(t.auth.unwrap().method, "password");
+    assert_eq!(journal(&env).last().unwrap().2.as_deref(), Some("typed"));
+
+    // Next time the vault answers by itself: no prompt.
+    env.ok(Request::Down {
+        selector: port.to_string(),
+    });
+    env.wait_phase(&port.to_string(), Phase::Stopped);
+    env.ok(Request::Up {
+        selector: port.to_string(),
+    });
+    env.wait_phase(&port.to_string(), Phase::Up);
+    assert_eq!(journal(&env).last().unwrap().2.as_deref(), Some("vault"));
+    let raw = fs::read(env.home.join(".local/share/scomber/vault.age"))
+        .or_else(|_| fs::read(env.home.join(".config/scomber/vault.age")))
+        .expect("vault file");
+    assert!(!String::from_utf8_lossy(&raw).contains("s3cr"), "encrypted");
+    assert!(!env.daemon_log().contains("s3cr"), "never logged");
+
+    // Locked vault: the user is asked again.
+    env.ok(Request::VaultLock);
+    env.ok(Request::Down {
+        selector: port.to_string(),
+    });
+    env.wait_phase(&port.to_string(), Phase::Stopped);
+    env.ok(Request::Up {
+        selector: port.to_string(),
+    });
+    let p = next_prompt(&mut tui);
+    assert!(p.vault.exists && !p.vault.unlocked);
+    env.ok(Request::Answer {
+        id: p.id,
+        value: Some("s3cr".into()),
+        remember: false,
+    });
+    env.wait_phase(&port.to_string(), Phase::Up);
+}
+
+#[test]
+fn wrong_saved_password_is_not_retried_blindly() {
+    let port = free_port();
+    let env = Env::new(&library(&[(port, "")]), "password=new-one", "");
+    let mut tui = subscriber(&env);
+    env.ok(Request::VaultCreate { master: "m".into() });
+    // Store an outdated password through a first prompt.
+    env.ok(Request::Up {
+        selector: port.to_string(),
+    });
+    let p = next_prompt(&mut tui);
+    env.ok(Request::Answer {
+        id: p.id,
+        value: Some("old-one".into()),
+        remember: true,
+    });
+    // ssh asks again: this time the daemon must not answer from the vault.
+    let p = next_prompt(&mut tui);
+    assert!(p.retry, "{p:?}");
+    env.ok(Request::Answer {
+        id: p.id,
+        value: Some("new-one".into()),
+        remember: true,
+    });
+    env.wait_phase(&port.to_string(), Phase::Up);
+}
+
+#[test]
+fn unknown_host_key_needs_a_decision() {
+    let port = free_port();
+    let env = Env::new(&library(&[(port, "")]), "hostkey", "");
+    let mut tui = subscriber(&env);
+    env.ok(Request::Up {
+        selector: port.to_string(),
+    });
+    let p = next_prompt(&mut tui);
+    assert!(
+        matches!(&p.prompt, Prompt::HostKey { fingerprint: Some(f), .. } if f == "SHA256:FAKEhostkeyFAKEhostkey"),
+        "{p:?}"
+    );
+    env.ok(Request::Answer {
+        id: p.id,
+        value: None,
+        remember: false,
+    });
+    let t = env.wait_phase(&port.to_string(), Phase::Failed);
+    let err = t.last_error.unwrap();
+    assert!(err.contains("ключ сервера не принят"), "{err}");
+
+    env.ok(Request::Up {
+        selector: port.to_string(),
+    });
+    let p = next_prompt(&mut tui);
+    env.ok(Request::Answer {
+        id: p.id,
+        value: Some("yes".into()),
+        remember: false,
+    });
+    env.wait_phase(&port.to_string(), Phase::Up);
+}
+
+#[test]
+fn askpass_needs_a_known_token() {
+    let env = Env::new(&library(&[]), "", "");
+    match env.ask(Request::Askpass {
+        token: "forged".into(),
+        prompt: "root@lab's password: ".into(),
+    }) {
+        Response::Error { message } => assert!(message.contains("токен"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // A token for a session: its target decides what the vault may give.
+    let token = env.ok(Request::NewToken {
+        target: "root@lab".into(),
+    });
+    assert_eq!(token.len(), 32);
+    match env.ask(Request::VaultUnlock { master: "x".into() }) {
+        Response::Error { message } => assert!(message.contains("ещё нет") || message.contains("нет"), "{message}"),
+        other => panic!("{other:?}"),
+    }
 }

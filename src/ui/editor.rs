@@ -15,6 +15,16 @@ pub struct Editor {
     /// First visible line / column (char) for scrolling.
     pub scroll_row: usize,
     pub scroll_col: usize,
+    /// A password: drawn as dots, never copied, wiped on drop.
+    pub masked: bool,
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        if self.masked {
+            zeroize::Zeroize::zeroize(&mut self.text);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,19 +43,21 @@ pub enum Move {
 
 impl Editor {
     pub fn single(text: &str) -> Self {
-        let mut e = Self {
-            multiline: false,
-            ..Default::default()
-        };
+        let mut e = Self::default();
+        e.multiline = false;
         e.set_text(text);
         e
     }
 
+    pub fn secret() -> Self {
+        let mut e = Self::default();
+        e.masked = true;
+        e
+    }
+
     pub fn multi(text: &str) -> Self {
-        let mut e = Self {
-            multiline: true,
-            ..Default::default()
-        };
+        let mut e = Self::default();
+        e.multiline = true;
         e.set_text(text);
         e.cursor = 0;
         e

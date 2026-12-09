@@ -5,9 +5,11 @@
 //! nothing to "adopt" after a restart (Tynec review bug #4) and no process is
 //! left unseen (orphans): tunnels live exactly as long as the daemon.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -17,13 +19,17 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::askpass::Prompt;
 use crate::db::Db;
 use crate::fsutil;
 use crate::ipc::{DaemonStatus, Event, Request, Response, TunnelStatus};
+use crate::ipc::{PromptRequest, VaultEntryInfo, VaultInfo};
 use crate::library::Library;
+use crate::model::TargetKey;
 use crate::paths::Paths;
 use crate::settings::Settings;
 use crate::tunnel::{self, Phase, Report, TunnelId, TunnelSpec};
+use crate::vault::{EntryKind, Vault, VaultError};
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -46,6 +52,28 @@ struct Entry {
     task: Option<JoinHandle<()>>,
     /// Open row in the sessions journal while the tunnel is up.
     session: Option<i64>,
+    /// The askpass token of the running tunnel.
+    token: Option<String>,
+    /// ssh waits for the user (a prompt is open): the runner pauses its deadline.
+    asking: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Who may ask through a token.
+struct TokenInfo {
+    target: TargetKey,
+    /// Tunnel id, or None for a TUI session.
+    tunnel: Option<TunnelId>,
+    password_prompts: u32,
+    /// How the last password was given: vault | typed.
+    password_from: Option<&'static str>,
+}
+
+/// An askpass call waiting for the user.
+struct Pending {
+    reply: Reply,
+    token: String,
+    request: PromptRequest,
+    asked: Instant,
 }
 
 impl Entry {
@@ -67,6 +95,13 @@ struct Daemon {
     db: Option<Db>,
     events: broadcast::Sender<Event>,
     reports: mpsc::Sender<(TunnelId, Report)>,
+    socket: PathBuf,
+    vault_path: PathBuf,
+    vault: Option<Vault>,
+    vault_used: Instant,
+    tokens: HashMap<String, TokenInfo>,
+    pending: BTreeMap<u64, Pending>,
+    next_prompt: u64,
 }
 
 impl Daemon {
@@ -167,6 +202,8 @@ impl Daemon {
                     stop: None,
                     task: None,
                     session: None,
+                    token: None,
+                    asking: Default::default(),
                 },
             );
             changed.push(id);
@@ -218,7 +255,28 @@ impl Daemon {
         }
         let spec = e.configured.clone().ok_or("туннеля больше нет в библиотеке")?;
         let (stop_tx, stop_rx) = watch::channel(false);
-        e.task = Some(tokio::spawn(tunnel::run(spec.clone(), settings, stop_rx, reports)));
+        let token = crate::askpass::new_token();
+        let env = crate::askpass::env(&token, &self.socket);
+        e.token = Some(token.clone());
+        e.asking.store(false, std::sync::atomic::Ordering::Release);
+        e.task = Some(tokio::spawn(tunnel::run(
+            spec.clone(),
+            settings,
+            env,
+            e.asking.clone(),
+            stop_rx,
+            reports,
+        )));
+        self.tokens.insert(
+            token,
+            TokenInfo {
+                target: spec.target.clone(),
+                tunnel: Some(id.clone()),
+                password_prompts: 0,
+                password_from: None,
+            },
+        );
+        let e = self.entries.get_mut(id).expect("entry");
         e.stop = Some(stop_tx);
         e.status = TunnelStatus {
             phase: Phase::Connecting,
@@ -262,6 +320,11 @@ impl Daemon {
                 e.status.since = t;
             }
             Report::Connecting { pid } => {
+                // A new ssh: a saved password gets its chance again.
+                if let Some(info) = e.token.as_ref().and_then(|t| self.tokens.get_mut(t)) {
+                    info.password_prompts = 0;
+                    info.password_from = None;
+                }
                 e.status.phase = Phase::Connecting;
                 e.status.pid = Some(pid);
                 e.status.since = t;
@@ -319,6 +382,23 @@ impl Daemon {
                 ));
             }
             Report::Finished { reason } => {
+                if let Some(tok) = e.token.take() {
+                    self.tokens.remove(&tok);
+                    let stale: Vec<u64> = self
+                        .pending
+                        .iter()
+                        .filter(|(_, p)| p.token == tok)
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for pid in stale {
+                        if let Some(p) = self.pending.remove(&pid) {
+                            let _ = p.reply.send(Response::Error {
+                                message: "соединение закрыто".into(),
+                            });
+                            let _ = self.events.send(Event::PromptDone { id: pid });
+                        }
+                    }
+                }
                 if let Some(s) = e.session.take() {
                     journal_end = Some((s, reason.clone().unwrap_or_else(|| "остановлен пользователем".into())));
                 }
@@ -348,6 +428,17 @@ impl Daemon {
         }
         if journal_start {
             e.session = self.db.as_ref().and_then(|db| journal_open(db, &e.status).ok());
+            let from = e
+                .token
+                .as_ref()
+                .and_then(|t| self.tokens.get(t))
+                .and_then(|i| i.password_from);
+            if let (Some(row), Some(from), Some(db)) = (e.session, from, self.db.as_ref()) {
+                let _ = db.conn().execute(
+                    "UPDATE sessions SET password_from = ?1 WHERE id = ?2",
+                    rusqlite::params![from, row],
+                );
+            }
         }
         if let (Some((row, reason)), Some(db)) = (journal_end, self.db.as_ref()) {
             let _ = journal_close(db, row, &reason, e.status.bytes_read, e.status.bytes_written);
@@ -379,7 +470,59 @@ impl Daemon {
             Request::Reload => self.reload(),
             Request::Up { selector } => self.resolve(&selector).and_then(|id| self.start(&id)),
             Request::Down { selector } => self.resolve(&selector).and_then(|id| self.stop(&id)),
-            Request::Restart { .. } | Request::Subscribe | Request::Shutdown => {
+            Request::NewToken { target } => match target.parse::<TargetKey>() {
+                Ok(key) => {
+                    let token = crate::askpass::new_token();
+                    self.tokens.insert(
+                        token.clone(),
+                        TokenInfo {
+                            target: key,
+                            tunnel: None,
+                            password_prompts: 0,
+                            password_from: None,
+                        },
+                    );
+                    Ok(token)
+                }
+                Err(e) => Err(e),
+            },
+            Request::DropToken { token } => {
+                self.tokens.remove(&token);
+                Ok("ok".into())
+            }
+            Request::Answer { id, value, remember } => self.answer(id, value, remember),
+            Request::VaultStatus => return Response::Vault(self.vault_info()),
+            Request::VaultCreate { master } => self.vault_open(&master, true),
+            Request::VaultUnlock { master } => self.vault_open(&master, false),
+            Request::VaultLock => {
+                self.vault = None;
+                self.emit_vault();
+                Ok("хранилище заблокировано".into())
+            }
+            Request::VaultRemove { kind, name } => match &mut self.vault {
+                None => Err("хранилище заблокировано".into()),
+                Some(v) => match v.remove(kind, &name) {
+                    Ok(true) => {
+                        self.emit_vault();
+                        Ok(format!("{} для {name} удалён из хранилища", kind.label()))
+                    }
+                    Ok(false) => Err(format!("в хранилище нет записи {name}")),
+                    Err(e) => Err(e.to_string()),
+                },
+            },
+            Request::VaultChangeMaster { old, new } => match Vault::open(&self.vault_path, &old) {
+                Ok(mut v) => match v.change_master(&new) {
+                    Ok(()) => {
+                        self.vault = Some(v);
+                        self.vault_used = Instant::now();
+                        self.emit_vault();
+                        Ok("мастер-пароль изменён".into())
+                    }
+                    Err(e) => Err(e.to_string()),
+                },
+                Err(e) => Err(e.to_string()),
+            },
+            Request::Restart { .. } | Request::Subscribe | Request::Shutdown | Request::Askpass { .. } => {
                 unreachable!("handled by the main loop or the connection")
             }
         };
@@ -387,6 +530,240 @@ impl Daemon {
             Ok(message) => Response::Ok { message },
             Err(message) => Response::Error { message },
         }
+    }
+
+    fn vault_info(&self) -> VaultInfo {
+        VaultInfo {
+            exists: Vault::exists(&self.vault_path),
+            unlocked: self.vault.is_some(),
+            entries: self
+                .vault
+                .iter()
+                .flat_map(|v| v.entries())
+                .map(|e| VaultEntryInfo {
+                    kind: e.kind,
+                    name: e.name.clone(),
+                    added: e.added,
+                    used: e.used,
+                })
+                .collect(),
+        }
+    }
+
+    fn emit_vault(&self) {
+        let _ = self.events.send(Event::Vault(self.vault_info()));
+    }
+
+    fn vault_open(&mut self, master: &str, create: bool) -> Result<String, String> {
+        if master.is_empty() {
+            return Err("пустой мастер-пароль".into());
+        }
+        let r = if create {
+            Vault::create(&self.vault_path, master)
+        } else {
+            Vault::open(&self.vault_path, master)
+        };
+        match r {
+            Ok(v) => {
+                self.vault = Some(v);
+                self.vault_used = Instant::now();
+                self.emit_vault();
+                Ok(if create {
+                    "хранилище создано и открыто".into()
+                } else {
+                    "хранилище открыто".into()
+                })
+            }
+            Err(VaultError::WrongPassword) => {
+                self.emit_log("error", "хранилище: неверный мастер-пароль");
+                Err(VaultError::WrongPassword.to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Lock the vault after `vault_lock_minutes` without use.
+    fn vault_autolock(&mut self) {
+        let limit = Duration::from_secs(u64::from(self.settings.vault_lock_minutes) * 60);
+        if self.vault.is_some() && self.settings.vault_lock_minutes > 0 && self.vault_used.elapsed() >= limit {
+            self.vault = None;
+            self.emit_log("info", "хранилище заблокировано: долго не использовалось");
+            self.emit_vault();
+        }
+    }
+
+    /// ssh (through `scomber` as askpass) wants something. Answer now from the
+    /// vault, or keep `reply` until the user answers in the TUI.
+    fn askpass(&mut self, token: String, text: String, reply: Reply) {
+        let Some(info) = self.tokens.get_mut(&token) else {
+            let _ = reply.send(Response::Error {
+                message: "неизвестный askpass-токен".into(),
+            });
+            return;
+        };
+        let prompt = Prompt::classify(&text);
+        let target = info.target.clone();
+        let origin = match &info.tunnel {
+            Some(id) => format!("туннель {}", id.0.split_once('#').map_or(id.0.as_str(), |(_, b)| b)),
+            None => "сессия".to_string(),
+        };
+        let mut retry = false;
+        // What the vault may answer: a password only for exactly this target's user and host.
+        let stored: Option<(EntryKind, String)> = match &prompt {
+            Prompt::Password { user, host } => {
+                info.password_prompts += 1;
+                retry = info.password_prompts > 1;
+                (user == &target.user && host == &target.host && !retry)
+                    .then(|| (EntryKind::Password, target.to_string()))
+            }
+            Prompt::Passphrase { key } => Some((EntryKind::Passphrase, key.clone())),
+            _ => None,
+        };
+        if let (Some((kind, name)), Some(v)) = (&stored, &mut self.vault)
+            && let Some(secret) = v.get(*kind, name).map(str::to_owned)
+        {
+            v.mark_used(*kind, name, now());
+            self.vault_used = Instant::now();
+            if *kind == EntryKind::Password
+                && let Some(info) = self.tokens.get_mut(&token)
+            {
+                info.password_from = Some("vault");
+            }
+            self.emit_log("info", format!("{target}: {} из хранилища", kind.label()));
+            let _ = self.events.send(Event::Answered {
+                token,
+                source: "vault".into(),
+            });
+            let _ = reply.send(Response::Secret { value: secret });
+            return;
+        }
+        if retry {
+            self.emit_log("error", format!("{target}: пароль не подошёл"));
+        }
+        // Nobody to ask: say what is needed instead of hanging. A TUI session's own
+        // ssh waits instead: that TUI is about to subscribe (it may have just started us).
+        let from_tui = self.tokens.get(&token).is_some_and(|i| i.tunnel.is_none());
+        if self.events.receiver_count() == 0 && !from_tui {
+            let what = match &prompt {
+                Prompt::Password { .. } => "нужен пароль",
+                Prompt::Passphrase { .. } => "нужна парольная фраза ключа",
+                Prompt::HostKey { .. } => "ключ сервера ещё не известен, его нужно подтвердить",
+                Prompt::Other => "ssh задаёт вопрос",
+            };
+            let message = format!("{target}: {what} — откройте Scomber (scomber), чтобы ответить");
+            self.emit_log("error", message.clone());
+            let _ = reply.send(Response::Error { message });
+            return;
+        }
+        let id = self.next_prompt;
+        self.next_prompt += 1;
+        let request = PromptRequest {
+            id,
+            target: target.to_string(),
+            origin,
+            prompt,
+            text,
+            retry,
+            vault: VaultInfo {
+                entries: Vec::new(),
+                ..self.vault_info()
+            },
+        };
+        let _ = self.events.send(Event::Prompt(request.clone()));
+        self.set_asking(&token, true);
+        self.pending.insert(
+            id,
+            Pending {
+                reply,
+                token,
+                request,
+                asked: Instant::now(),
+            },
+        );
+    }
+
+    fn set_asking(&self, token: &str, on: bool) {
+        let on = on || self.pending.values().any(|p| p.token == token);
+        if let Some(id) = self.tokens.get(token).and_then(|i| i.tunnel.as_ref())
+            && let Some(e) = self.entries.get(id)
+        {
+            e.asking.store(on, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn answer(&mut self, id: u64, value: Option<String>, remember: bool) -> Result<String, String> {
+        let p = self.pending.remove(&id).ok_or("вопрос уже закрыт")?;
+        let _ = self.events.send(Event::PromptDone { id });
+        self.set_asking(&p.token, false);
+        let Some(value) = value else {
+            let message = match &p.request.prompt {
+                Prompt::HostKey { .. } => "ключ сервера не принят",
+                Prompt::Password { .. } => "пароль не введён",
+                Prompt::Passphrase { .. } => "парольная фраза не введена",
+                Prompt::Other => "вопрос ssh остался без ответа",
+            };
+            let _ = p.reply.send(Response::Error {
+                message: format!("{}: {message}", p.request.target),
+            });
+            return Ok("отказ передан ssh".into());
+        };
+        let mut msg = "ответ передан ssh".to_string();
+        let target = p.request.target.clone();
+        let save: Option<(EntryKind, String)> = match &p.request.prompt {
+            Prompt::Password { .. } => Some((EntryKind::Password, target.clone())),
+            Prompt::Passphrase { key } => Some((EntryKind::Passphrase, key.clone())),
+            _ => None,
+        };
+        if let Some((kind, _)) = &save
+            && *kind == EntryKind::Password
+            && let Some(info) = self.tokens.get_mut(&p.token)
+        {
+            info.password_from = Some("typed");
+        }
+        if remember && let Some((kind, name)) = save {
+            match &mut self.vault {
+                Some(v) => match v.set(kind, &name, &value, now()) {
+                    Ok(()) => {
+                        self.vault_used = Instant::now();
+                        msg = format!("{} для {name} сохранён в хранилище", kind.label());
+                        self.emit_vault();
+                    }
+                    Err(e) => msg = format!("ответ передан, но не сохранён: {e}"),
+                },
+                None => msg = "ответ передан, но хранилище заблокировано — не сохранён".into(),
+            }
+        }
+        let _ = self.events.send(Event::Answered {
+            token: p.token,
+            source: "typed".into(),
+        });
+        let _ = p.reply.send(Response::Secret { value });
+        Ok(msg)
+    }
+
+    /// Prompts nobody answered in time get a refusal, so ssh does not hang.
+    fn expire_prompts(&mut self) {
+        let old: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.asked.elapsed() >= crate::askpass::PROMPT_TIMEOUT)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in old {
+            if let Some(p) = self.pending.remove(&id) {
+                self.set_asking(&p.token, false);
+                let _ = p.reply.send(Response::Error {
+                    message: format!("{}: нет ответа", p.request.target),
+                });
+                let _ = self.events.send(Event::PromptDone { id });
+                self.emit_log("error", format!("{}: вопрос ssh остался без ответа", p.request.target));
+            }
+        }
+    }
+
+    /// Prompts still open, for a TUI that subscribes later.
+    fn open_prompts(&self) -> Vec<PromptRequest> {
+        self.pending.values().map(|p| p.request.clone()).collect()
     }
 
     async fn shutdown(&mut self) {
@@ -497,6 +874,13 @@ pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Resu
         db,
         events,
         reports: reports_tx,
+        socket: socket.clone(),
+        vault_path: paths.vault_file(),
+        vault: None,
+        vault_used: Instant::now(),
+        tokens: HashMap::new(),
+        pending: BTreeMap::new(),
+        next_prompt: 1,
     };
     let _ = d.reload();
     let autostart: Vec<TunnelId> = d
@@ -520,6 +904,7 @@ pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Resu
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sighup = signal(SignalKind::hangup())?;
     let mut restarts: Vec<TunnelId> = Vec::new();
+    let mut housekeeping = tokio::time::interval(Duration::from_secs(1));
     let mut shutdown_reply: Option<Reply> = None;
 
     loop {
@@ -553,17 +938,28 @@ pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Resu
                     };
                     let _ = reply.send(resp);
                 }
+                Msg::Request(Request::Askpass { token, prompt }, reply) => d.askpass(token, prompt, reply),
                 Msg::Request(req, reply) => {
                     let _ = reply.send(d.handle(req));
                 }
                 Msg::Subscribe(reply) => {
-                    let _ = reply.send((d.status(), d.events.subscribe()));
+                    let rx = d.events.subscribe();
+                    let _ = reply.send((d.status(), rx));
+                    // A TUI that opens late still sees what ssh is waiting for.
+                    for p in d.open_prompts() {
+                        let _ = d.events.send(Event::Prompt(p));
+                    }
+                    let _ = d.events.send(Event::Vault(d.vault_info()));
                 }
                 Msg::Shutdown(reply) => {
                     shutdown_reply = Some(reply);
                     break;
                 }
             },
+            _ = housekeeping.tick() => {
+                d.expire_prompts();
+                d.vault_autolock();
+            }
             _ = sighup.recv() => {
                 if let Ok(m) = d.reload() {
                     d.emit_log("info", m);

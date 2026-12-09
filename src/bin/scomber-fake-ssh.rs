@@ -11,6 +11,8 @@
 //! * `flood`          after opening ports, write to stderr without end
 //! * `auth=publickey:PATH` / `auth=password` / `auth=keyboard-interactive`
 //!   write the matching lines to the `-E` log like real OpenSSH
+//! * `hostkey`        ask `$SSH_ASKPASS` to accept an unknown host key first
+//! * `password=SECRET` ask `$SSH_ASKPASS` for `user@host's password:` (3 tries)
 //!
 //! Without directives it opens the ports, logs publickey auth and waits.
 
@@ -89,7 +91,38 @@ fn main() {
         process::exit(255);
     }
 
-    let auth = get("auth").unwrap_or_else(|| "publickey:/home/test/.ssh/id_ed25519".into());
+    if get("hostkey").is_some() {
+        let prompt = format!(
+            "The authenticity of host '{host} (192.0.2.1)' can't be established.\n\
+             ED25519 key fingerprint is SHA256:FAKEhostkeyFAKEhostkey.\n\
+             This key is not known by any other names.\n\
+             Are you sure you want to continue connecting (yes/no/[fingerprint])? "
+        );
+        if askpass(&prompt).as_deref() != Some("yes") {
+            eprintln!("Host key verification failed.");
+            process::exit(255);
+        }
+        eprintln!("Warning: Permanently added '{host}' (ED25519) to the list of known hosts.");
+    }
+    let mut auth = get("auth").unwrap_or_else(|| "publickey:/home/test/.ssh/id_ed25519".into());
+    if let Some(secret) = get("password") {
+        let mut ok = false;
+        for _ in 0..3 {
+            match askpass(&format!("{destination}'s password: ")) {
+                Some(p) if p == secret => {
+                    ok = true;
+                    break;
+                }
+                Some(_) => eprintln!("Permission denied, please try again."),
+                None => break,
+            }
+        }
+        if !ok {
+            eprintln!("{destination}: Permission denied (password).");
+            process::exit(255);
+        }
+        auth = "password".into();
+    }
     let (method, key) = auth
         .split_once(':')
         .map_or((auth.as_str(), None), |(m, k)| (m, Some(k)));
@@ -131,6 +164,19 @@ fn main() {
     loop {
         thread::sleep(Duration::from_secs(3600));
     }
+}
+
+/// Run `$SSH_ASKPASS prompt` like OpenSSH does; `None` when it fails.
+fn askpass(prompt: &str) -> Option<String> {
+    let prog = env::var("SSH_ASKPASS").ok()?;
+    let out = process::Command::new(prog)
+        .arg(prompt)
+        .stderr(process::Stdio::inherit())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string())
 }
 
 /// `127.0.0.1:8081:host:port`, `8081:host:port`, `[::1]:8081:…` or a SOCKS

@@ -32,6 +32,8 @@ pub struct Settings {
     pub session_scrollback: usize,
     /// Three Esc presses within half a second release a session window (besides Ctrl+]).
     pub session_triple_esc: bool,
+    /// The vault locks itself after this many minutes without use (0: never).
+    pub vault_lock_minutes: u32,
 }
 
 impl Default for Settings {
@@ -49,6 +51,7 @@ impl Default for Settings {
             terminal: Vec::new(),
             session_scrollback: 5000,
             session_triple_esc: false,
+            vault_lock_minutes: 30,
         }
     }
 }
