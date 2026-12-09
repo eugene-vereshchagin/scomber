@@ -5,9 +5,14 @@ use std::path::Path;
 use std::process::Command;
 
 fn scomber(home: &Path, args: &[&str]) -> (bool, String) {
+    scomber_in("ru", home, args)
+}
+
+fn scomber_in(lang: &str, home: &Path, args: &[&str]) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_scomber"))
         .args(args)
         .env_clear()
+        .env("SCOMBER_LANG", lang)
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
         .output()
@@ -71,4 +76,34 @@ fn paths_follow_xdg_defaults() {
     let h = home.path().display().to_string();
     assert!(out.contains(&format!("{h}/.config/scomber/library.toml")), "{out}");
     assert!(out.contains(&format!("{h}/.local/state/scomber/scomber.db")), "{out}");
+}
+
+#[test]
+fn english_follows_the_locale_and_settings_override_it() {
+    let home = tempfile::tempdir().unwrap();
+    let lib = home.path().join("lib.toml");
+    fs::write(&lib, "[[target]]\nuser = \"root\"\nhost = \"-x\"\n").unwrap();
+    let run = |envs: &[(&str, &str)]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_scomber"))
+            .args(["--library", lib.to_str().unwrap(), "check"])
+            .env_clear()
+            .env("HOME", home.path())
+            .envs(envs.iter().copied())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let en = run(&[("LANG", "en_US.UTF-8")]);
+    assert!(
+        en.contains("has errors") && en.contains("line 1: host cannot start with"),
+        "{en}"
+    );
+    let ru = run(&[("LANG", "ru_RU.UTF-8")]);
+    assert!(ru.contains("содержит ошибки") && ru.contains("строка 1"), "{ru}");
+    fs::create_dir_all(home.path().join(".config/scomber")).unwrap();
+    fs::write(home.path().join(".config/scomber/settings.toml"), "language = \"ru\"\n").unwrap();
+    let ru = run(&[("LANG", "en_US.UTF-8")]);
+    assert!(ru.contains("содержит ошибки"), "settings beat the locale: {ru}");
+    let en = run(&[("LANG", "ru_RU.UTF-8"), ("SCOMBER_LANG", "en")]);
+    assert!(en.contains("has errors"), "SCOMBER_LANG beats settings: {en}");
 }

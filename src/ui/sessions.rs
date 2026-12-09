@@ -74,20 +74,21 @@ impl Session {
         {
             self.read_log(db, &mut out);
             let reason = if st.success() {
-                "сессия завершена".to_string()
+                t!("сессия завершена", "session ended").to_string()
             } else if let Some(sig) = st.signal() {
-                format!("ssh прерван сигналом {sig}")
+                tf!("ssh прерван сигналом {sig}", "ssh killed by signal {sig}")
             } else {
                 let why = crate::sshlog::failure_reason(self.messages.iter());
                 match (st.exit_code(), why) {
-                    (255, Some(w)) => format!("ошибка ssh: {w}"),
-                    (255, None) => "ошибка ssh (код 255)".into(),
-                    (c, _) => format!("сессия завершена с кодом {c}"),
+                    (255, Some(w)) => tf!("ошибка ssh: {w}", "ssh error: {w}"),
+                    (255, None) => t!("ошибка ssh (код 255)", "ssh error (code 255)").into(),
+                    (c, _) => tf!("сессия завершена с кодом {c}", "session ended with code {c}"),
                 }
             };
             let color = if st.success() { "2" } else { "1;31" };
-            self.pty.inject(&format!(
-                "\r\n\x1b[0;{color}m[Scomber] {reason}. Esc — закрыть окно.\x1b[0m"
+            self.pty.inject(&tf!(
+                "\r\n\x1b[0;{color}m[Scomber] {reason}. Esc — закрыть окно.\x1b[0m",
+                "\r\n\x1b[0;{color}m[Scomber] {reason}. Esc closes the window.\x1b[0m"
             ));
             if let (Some(db), Some(row)) = (db, self.journal) {
                 let _ = db.session_close(row, crate::daemon::now(), &reason, !st.success());
@@ -136,7 +137,7 @@ impl Session {
         if self.auth.is_none()
             && let Some(a) = self.tracker.result.clone()
         {
-            out.push(format!("{}: вход: {}", self.target, a.describe()));
+            out.push(tf!("{}: вход: {}", "{}: login: {}", self.target, a.describe()));
             if let (Some(db), Some(row)) = (db, self.journal) {
                 let _ = db.session_auth(row, &a);
             }
@@ -161,7 +162,7 @@ impl Session {
             t += &format!(" — {rt}");
         }
         if self.ended.is_some() {
-            t += " [завершена]";
+            t += t!(" [завершена]", " [ended]");
         }
         t
     }

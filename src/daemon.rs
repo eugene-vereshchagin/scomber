@@ -157,7 +157,13 @@ impl Daemon {
             Err(e) => {
                 let msg = e.to_string();
                 self.library_error = Some(msg.clone());
-                self.emit_log("error", format!("библиотека не перечитана, работаю с прежней: {msg}"));
+                self.emit_log(
+                    "error",
+                    tf!(
+                        "библиотека не перечитана, работаю с прежней: {msg}",
+                        "library not reloaded, keeping the previous one: {msg}"
+                    ),
+                );
                 return Err(msg);
             }
         };
@@ -177,9 +183,13 @@ impl Daemon {
                     e.status.comment = spec.tunnel.comment.clone();
                     e.status.autostart = spec.tunnel.autostart;
                     e.status.stale = match &e.running {
-                        Some(r) if !r.same_connection(&spec) => {
-                            Some("параметры в библиотеке изменены — перезапустите туннель".into())
-                        }
+                        Some(r) if !r.same_connection(&spec) => Some(
+                            t!(
+                                "параметры в библиотеке изменены — перезапустите туннель",
+                                "settings changed in the library — restart the tunnel"
+                            )
+                            .into(),
+                        ),
                         _ => None,
                     };
                     if e.running.is_none() {
@@ -189,7 +199,13 @@ impl Daemon {
                 }
                 None => {
                     e.configured = None;
-                    e.status.stale = Some("туннель удалён из библиотеки — работает до остановки".into());
+                    e.status.stale = Some(
+                        t!(
+                            "туннель удалён из библиотеки — работает до остановки",
+                            "tunnel removed from the library — runs until stopped"
+                        )
+                        .into(),
+                    );
                 }
             }
             changed.push(id.clone());
@@ -218,8 +234,9 @@ impl Daemon {
         for id in changed {
             self.emit_tunnel(&id);
         }
-        Ok(format!(
+        Ok(tf!(
             "библиотека перечитана: туннелей {}, новых {added}",
+            "library reloaded: {} tunnels, {added} new",
             self.entries.len()
         ))
     }
@@ -245,9 +262,13 @@ impl Daemon {
         };
         match matches.as_slice() {
             [one] => Ok((*one).clone()),
-            [] => Err(format!("туннель «{sel}» не найден; см. scomber status")),
-            many => Err(format!(
+            [] => Err(tf!(
+                "туннель «{sel}» не найден; см. scomber status",
+                "tunnel \"{sel}\" not found; see scomber status"
+            )),
+            many => Err(tf!(
                 "«{sel}» подходит к нескольким туннелям, уточните: {}",
+                "\"{sel}\" matches several tunnels, be more specific: {}",
                 many.iter().map(|i| i.0.as_str()).collect::<Vec<_>>().join(", ")
             )),
         }
@@ -256,11 +277,17 @@ impl Daemon {
     fn start(&mut self, id: &TunnelId) -> Result<String, String> {
         let settings = self.settings.clone();
         let reports = self.reports.clone();
-        let e = self.entries.get_mut(id).ok_or("нет такого туннеля")?;
+        let e = self
+            .entries
+            .get_mut(id)
+            .ok_or(t!("нет такого туннеля", "no such tunnel"))?;
         if e.running.is_some() {
-            return Err(format!("{id} уже {}", e.status.phase.label()));
+            return Err(tf!("{id} уже {}", "{id} is already {}", e.status.phase.label()));
         }
-        let spec = e.configured.clone().ok_or("туннеля больше нет в библиотеке")?;
+        let spec = e.configured.clone().ok_or(t!(
+            "туннеля больше нет в библиотеке",
+            "the tunnel is no longer in the library"
+        ))?;
         let (stop_tx, stop_rx) = watch::channel(false);
         let token = crate::askpass::new_token();
         let env = crate::askpass::env(&token, &self.socket);
@@ -291,18 +318,21 @@ impl Daemon {
         };
         e.running = Some(spec);
         self.emit_tunnel(id);
-        Ok(format!("{id}: запускается"))
+        Ok(tf!("{id}: запускается", "{id}: starting"))
     }
 
     fn stop(&mut self, id: &TunnelId) -> Result<String, String> {
-        let e = self.entries.get_mut(id).ok_or("нет такого туннеля")?;
+        let e = self
+            .entries
+            .get_mut(id)
+            .ok_or(t!("нет такого туннеля", "no such tunnel"))?;
         match &e.stop {
             Some(stop) if e.running.is_some() => {
                 let _ = stop.send(true);
                 e.status.phase = Phase::Stopping;
                 e.status.since = now();
                 self.emit_tunnel(id);
-                Ok(format!("{id}: останавливается"))
+                Ok(tf!("{id}: останавливается", "{id}: stopping"))
             }
             _ => {
                 if e.status.phase == Phase::Failed {
@@ -310,7 +340,7 @@ impl Daemon {
                     e.status.since = now();
                     self.emit_tunnel(id);
                 }
-                Err(format!("{id} не запущен"))
+                Err(tf!("{id} не запущен", "{id} is not running"))
             }
         }
     }
@@ -344,11 +374,16 @@ impl Daemon {
                 e.status.auth = auth.clone();
                 e.status.last_error = None;
                 journal_start = true;
-                let how = auth.map(|a| format!(", вход: {}", a.describe())).unwrap_or_default();
-                log_line = Some(("info", format!("{id}: работает (PID {pid}{how})")));
+                let how = auth
+                    .map(|a| tf!(", вход: {}", ", login: {}", a.describe()))
+                    .unwrap_or_default();
+                log_line = Some((
+                    "info",
+                    tf!("{id}: работает (PID {pid}{how})", "{id}: up (PID {pid}{how})"),
+                ));
             }
             Report::Auth(auth) => {
-                log_line = Some(("info", format!("{id}: вход: {}", auth.describe())));
+                log_line = Some(("info", tf!("{id}: вход: {}", "{id}: login: {}", auth.describe())));
                 if let (Some(row), Some(db)) = (e.session, self.db.as_ref()) {
                     let _ = db.conn().execute(
                         "UPDATE sessions SET auth_method = ?1, auth_key = ?2, auth_key_fp = ?3 WHERE id = ?4",
@@ -382,8 +417,9 @@ impl Daemon {
                 e.status.last_error = Some(reason.clone());
                 log_line = Some((
                     "error",
-                    format!(
+                    tf!(
                         "{id}: соединение потеряно: {reason}; повтор через {} с (попытка {attempt})",
+                        "{id}: connection lost: {reason}; retry in {} s (attempt {attempt})",
                         retry_in.as_secs()
                     ),
                 ));
@@ -400,7 +436,7 @@ impl Daemon {
                     for pid in stale {
                         if let Some(p) = self.pending.remove(&pid) {
                             let _ = p.reply.send(Response::Error {
-                                message: "соединение закрыто".into(),
+                                message: t!("соединение закрыто", "connection closed").into(),
                             });
                             let _ = self.events.send(Event::PromptDone { id: pid });
                         }
@@ -409,7 +445,9 @@ impl Daemon {
                 if let Some(s) = e.session.take() {
                     journal_end = Some((
                         s,
-                        reason.clone().unwrap_or_else(|| "остановлен пользователем".into()),
+                        reason
+                            .clone()
+                            .unwrap_or_else(|| t!("остановлен пользователем", "stopped by the user").into()),
                         reason.is_some(),
                     ));
                 }
@@ -432,7 +470,7 @@ impl Daemon {
                     }
                     None => {
                         e.status.phase = Phase::Stopped;
-                        log_line = Some(("info", format!("{id}: остановлен")));
+                        log_line = Some(("info", tf!("{id}: остановлен", "{id}: stopped")));
                     }
                 }
             }
@@ -509,16 +547,20 @@ impl Daemon {
             Request::VaultLock => {
                 self.vault = None;
                 self.emit_vault();
-                Ok("хранилище заблокировано".into())
+                Ok(t!("хранилище заблокировано", "vault locked").into())
             }
             Request::VaultRemove { kind, name } => match &mut self.vault {
-                None => Err("хранилище заблокировано".into()),
+                None => Err(t!("хранилище заблокировано", "vault locked").into()),
                 Some(v) => match v.remove(kind, &name) {
                     Ok(true) => {
                         self.emit_vault();
-                        Ok(format!("{} для {name} удалён из хранилища", kind.label()))
+                        Ok(tf!(
+                            "{} для {name} удалён из хранилища",
+                            "{} for {name} removed from the vault",
+                            kind.label()
+                        ))
                     }
-                    Ok(false) => Err(format!("в хранилище нет записи {name}")),
+                    Ok(false) => Err(tf!("в хранилище нет записи {name}", "no entry {name} in the vault")),
                     Err(e) => Err(e.to_string()),
                 },
             },
@@ -528,7 +570,7 @@ impl Daemon {
                         self.vault = Some(v);
                         self.vault_used = Instant::now();
                         self.emit_vault();
-                        Ok("мастер-пароль изменён".into())
+                        Ok(t!("мастер-пароль изменён", "master password changed").into())
                     }
                     Err(e) => Err(e.to_string()),
                 },
@@ -554,7 +596,15 @@ impl Daemon {
                 if let (Some(db), Some(row)) = (&self.db, row) {
                     let _ = db.foreign_close(row, t, f.bytes_read, f.bytes_written);
                 }
-                self.emit_log("info", format!("{}: {} завершён (PID {pid})", f.target, f.kind.label()));
+                self.emit_log(
+                    "info",
+                    tf!(
+                        "{}: {} завершён (PID {pid})",
+                        "{}: {} ended (PID {pid})",
+                        f.target,
+                        f.kind.label()
+                    ),
+                );
             }
         }
         for f in found {
@@ -569,7 +619,13 @@ impl Daemon {
                     }
                     self.emit_log(
                         "info",
-                        format!("{}: {} вне Scomber (PID {})", f.target, f.kind.label(), f.pid),
+                        tf!(
+                            "{}: {} вне Scomber (PID {})",
+                            "{}: {} outside Scomber (PID {})",
+                            f.target,
+                            f.kind.label(),
+                            f.pid
+                        ),
                     );
                     self.foreign.insert(f.pid, (f, row));
                 }
@@ -604,7 +660,7 @@ impl Daemon {
 
     fn vault_open(&mut self, master: &str, create: bool) -> Result<String, String> {
         if master.is_empty() {
-            return Err("пустой мастер-пароль".into());
+            return Err(t!("пустой мастер-пароль", "empty master password").into());
         }
         let r = if create {
             Vault::create(&self.vault_path, master)
@@ -617,13 +673,16 @@ impl Daemon {
                 self.vault_used = Instant::now();
                 self.emit_vault();
                 Ok(if create {
-                    "хранилище создано и открыто".into()
+                    t!("хранилище создано и открыто", "vault created and unlocked").into()
                 } else {
-                    "хранилище открыто".into()
+                    t!("хранилище открыто", "vault unlocked").into()
                 })
             }
             Err(VaultError::WrongPassword) => {
-                self.emit_log("error", "хранилище: неверный мастер-пароль");
+                self.emit_log(
+                    "error",
+                    t!("хранилище: неверный мастер-пароль", "vault: wrong master password"),
+                );
                 Err(VaultError::WrongPassword.to_string())
             }
             Err(e) => Err(e.to_string()),
@@ -635,7 +694,13 @@ impl Daemon {
         let limit = Duration::from_secs(u64::from(self.settings.vault_lock_minutes) * 60);
         if self.vault.is_some() && self.settings.vault_lock_minutes > 0 && self.vault_used.elapsed() >= limit {
             self.vault = None;
-            self.emit_log("info", "хранилище заблокировано: долго не использовалось");
+            self.emit_log(
+                "info",
+                t!(
+                    "хранилище заблокировано: долго не использовалось",
+                    "vault locked: unused for a while"
+                ),
+            );
             self.emit_vault();
         }
     }
@@ -645,15 +710,19 @@ impl Daemon {
     fn askpass(&mut self, token: String, text: String, reply: Reply) {
         let Some(info) = self.tokens.get_mut(&token) else {
             let _ = reply.send(Response::Error {
-                message: "неизвестный askpass-токен".into(),
+                message: t!("неизвестный askpass-токен", "unknown askpass token").into(),
             });
             return;
         };
         let prompt = Prompt::classify(&text);
         let target = info.target.clone();
         let origin = match &info.tunnel {
-            Some(id) => format!("туннель {}", id.0.split_once('#').map_or(id.0.as_str(), |(_, b)| b)),
-            None => "сессия".to_string(),
+            Some(id) => tf!(
+                "туннель {}",
+                "tunnel {}",
+                id.0.split_once('#').map_or(id.0.as_str(), |(_, b)| b)
+            ),
+            None => t!("сессия", "session").to_string(),
         };
         let mut retry = false;
         // What the vault may answer: a password only for exactly this target's user and host.
@@ -677,7 +746,10 @@ impl Daemon {
             {
                 info.password_from = Some("vault");
             }
-            self.emit_log("info", format!("{target}: {} из хранилища", kind.label()));
+            self.emit_log(
+                "info",
+                tf!("{target}: {} из хранилища", "{target}: {} from the vault", kind.label()),
+            );
             let _ = self.events.send(Event::Answered {
                 token,
                 source: "vault".into(),
@@ -686,19 +758,28 @@ impl Daemon {
             return;
         }
         if retry {
-            self.emit_log("error", format!("{target}: пароль не подошёл"));
+            self.emit_log(
+                "error",
+                tf!("{target}: пароль не подошёл", "{target}: password rejected"),
+            );
         }
         // Nobody to ask: say what is needed instead of hanging. A TUI session's own
         // ssh waits instead: that TUI is about to subscribe (it may have just started us).
         let from_tui = self.tokens.get(&token).is_some_and(|i| i.tunnel.is_none());
         if self.events.receiver_count() == 0 && !from_tui {
             let what = match &prompt {
-                Prompt::Password { .. } => "нужен пароль",
-                Prompt::Passphrase { .. } => "нужна парольная фраза ключа",
-                Prompt::HostKey { .. } => "ключ сервера ещё не известен, его нужно подтвердить",
-                Prompt::Other => "ssh задаёт вопрос",
+                Prompt::Password { .. } => t!("нужен пароль", "a password is needed"),
+                Prompt::Passphrase { .. } => t!("нужна парольная фраза ключа", "the key passphrase is needed"),
+                Prompt::HostKey { .. } => t!(
+                    "ключ сервера ещё не известен, его нужно подтвердить",
+                    "the server key is not known yet and must be confirmed"
+                ),
+                Prompt::Other => t!("ssh задаёт вопрос", "ssh asks a question"),
             };
-            let message = format!("{target}: {what} — откройте Scomber (scomber), чтобы ответить");
+            let message = tf!(
+                "{target}: {what} — откройте Scomber (scomber), чтобы ответить",
+                "{target}: {what} — open Scomber (scomber) to answer"
+            );
             self.emit_log("error", message.clone());
             let _ = reply.send(Response::Error { message });
             return;
@@ -740,22 +821,25 @@ impl Daemon {
     }
 
     fn answer(&mut self, id: u64, value: Option<String>, remember: bool) -> Result<String, String> {
-        let p = self.pending.remove(&id).ok_or("вопрос уже закрыт")?;
+        let p = self
+            .pending
+            .remove(&id)
+            .ok_or(t!("вопрос уже закрыт", "the question is already closed"))?;
         let _ = self.events.send(Event::PromptDone { id });
         self.set_asking(&p.token, false);
         let Some(value) = value else {
             let message = match &p.request.prompt {
-                Prompt::HostKey { .. } => "ключ сервера не принят",
-                Prompt::Password { .. } => "пароль не введён",
-                Prompt::Passphrase { .. } => "парольная фраза не введена",
-                Prompt::Other => "вопрос ssh остался без ответа",
+                Prompt::HostKey { .. } => t!("ключ сервера не принят", "server key not accepted"),
+                Prompt::Password { .. } => t!("пароль не введён", "no password entered"),
+                Prompt::Passphrase { .. } => t!("парольная фраза не введена", "no passphrase entered"),
+                Prompt::Other => t!("вопрос ssh остался без ответа", "the ssh question was not answered"),
             };
             let _ = p.reply.send(Response::Error {
                 message: format!("{}: {message}", p.request.target),
             });
-            return Ok("отказ передан ssh".into());
+            return Ok(t!("отказ передан ssh", "refusal passed to ssh").into());
         };
-        let mut msg = "ответ передан ssh".to_string();
+        let mut msg = t!("ответ передан ssh", "answer passed to ssh").to_string();
         let target = p.request.target.clone();
         let save: Option<(EntryKind, String)> = match &p.request.prompt {
             Prompt::Password { .. } => Some((EntryKind::Password, target.clone())),
@@ -773,12 +857,22 @@ impl Daemon {
                 Some(v) => match v.set(kind, &name, &value, now()) {
                     Ok(()) => {
                         self.vault_used = Instant::now();
-                        msg = format!("{} для {name} сохранён в хранилище", kind.label());
+                        msg = tf!(
+                            "{} для {name} сохранён в хранилище",
+                            "{} for {name} saved in the vault",
+                            kind.label()
+                        );
                         self.emit_vault();
                     }
-                    Err(e) => msg = format!("ответ передан, но не сохранён: {e}"),
+                    Err(e) => msg = tf!("ответ передан, но не сохранён: {e}", "answer passed but not saved: {e}"),
                 },
-                None => msg = "ответ передан, но хранилище заблокировано — не сохранён".into(),
+                None => {
+                    msg = t!(
+                        "ответ передан, но хранилище заблокировано — не сохранён",
+                        "answer passed, but the vault is locked — not saved"
+                    )
+                    .into()
+                }
             }
         }
         let _ = self.events.send(Event::Answered {
@@ -801,10 +895,17 @@ impl Daemon {
             if let Some(p) = self.pending.remove(&id) {
                 self.set_asking(&p.token, false);
                 let _ = p.reply.send(Response::Error {
-                    message: format!("{}: нет ответа", p.request.target),
+                    message: tf!("{}: нет ответа", "{}: no answer", p.request.target),
                 });
                 let _ = self.events.send(Event::PromptDone { id });
-                self.emit_log("error", format!("{}: вопрос ssh остался без ответа", p.request.target));
+                self.emit_log(
+                    "error",
+                    tf!(
+                        "{}: вопрос ssh остался без ответа",
+                        "{}: the ssh question was not answered",
+                        p.request.target
+                    ),
+                );
             }
         }
     }
@@ -815,7 +916,13 @@ impl Daemon {
     }
 
     async fn shutdown(&mut self) {
-        self.emit_log("info", "демон останавливается, туннели закрываются");
+        self.emit_log(
+            "info",
+            t!(
+                "демон останавливается, туннели закрываются",
+                "daemon stopping, closing tunnels"
+            ),
+        );
         let mut tasks = Vec::new();
         for e in self.entries.values_mut() {
             if let Some(stop) = &e.stop {
@@ -833,8 +940,8 @@ impl Daemon {
         .await;
         if let Some(db) = &self.db {
             let _ = db.conn().execute(
-                "UPDATE sessions SET ended_at = ?1, exit_reason = 'демон остановлен' WHERE ended_at IS NULL AND (origin = 'foreign' OR (origin = 'own' AND kind = 'tunnel'))",
-                [now()],
+                "UPDATE sessions SET ended_at = ?1, exit_reason = ?2 WHERE ended_at IS NULL AND (origin = 'foreign' OR (origin = 'own' AND kind = 'tunnel'))",
+                rusqlite::params![now(), t!("демон остановлен", "daemon stopped")],
             );
         }
     }
@@ -887,15 +994,19 @@ pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Resu
             .write(true)
             .mode(0o600)
             .open(&lock_path)
-            .with_context(|| format!("не удалось создать {}", lock_path.display()))?
+            .with_context(|| tf!("не удалось создать {}", "cannot create {}", lock_path.display()))?
     };
     if lock.try_lock().is_err() {
-        anyhow::bail!("демон уже запущен ({})", lock_path.display());
+        anyhow::bail!(tf!(
+            "демон уже запущен ({})",
+            "the daemon is already running ({})",
+            lock_path.display()
+        ));
     }
     let socket = paths.daemon_socket();
     let _ = fs::remove_file(&socket);
-    let listener =
-        UnixListener::bind(&socket).with_context(|| format!("не удалось открыть сокет {}", socket.display()))?;
+    let listener = UnixListener::bind(&socket)
+        .with_context(|| tf!("не удалось открыть сокет {}", "cannot open socket {}", socket.display()))?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
 
     let settings = Settings::load(&paths.settings_file())?;
@@ -903,18 +1014,24 @@ pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Resu
         Ok(db) => {
             // Sessions left open by a crash.
             let _ = db.conn().execute(
-                "UPDATE sessions SET ended_at = started_at, exit_reason = 'демон был прерван' WHERE ended_at IS NULL AND origin = 'own' AND kind = 'tunnel'",
-                [],
+                "UPDATE sessions SET ended_at = started_at, exit_reason = ?1 WHERE ended_at IS NULL AND origin = 'own' AND kind = 'tunnel'",
+                rusqlite::params![t!("демон был прерван", "the daemon was interrupted")],
             );
             // Foreign connections seen before: we no longer know when they ended.
             let _ = db.conn().execute(
-                "UPDATE sessions SET ended_at = ?1, exit_reason = 'демон был остановлен' WHERE ended_at IS NULL AND origin = 'foreign'",
-                [now()],
+                "UPDATE sessions SET ended_at = ?1, exit_reason = ?2 WHERE ended_at IS NULL AND origin = 'foreign'",
+                rusqlite::params![now(), t!("демон был остановлен", "the daemon was stopped")],
             );
             Some(db)
         }
         Err(e) => {
-            log("error", &format!("журнал недоступен, работаю без него: {e:#}"));
+            log(
+                "error",
+                &tf!(
+                    "журнал недоступен, работаю без него: {e:#}",
+                    "journal unavailable, running without it: {e:#}"
+                ),
+            );
             None
         }
     };
@@ -950,7 +1067,12 @@ pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Resu
     }
     d.emit_log(
         "info",
-        format!("демон запущен, PID {}, сокет {}", std::process::id(), socket.display()),
+        tf!(
+            "демон запущен, PID {}, сокет {}",
+            "daemon started, PID {}, socket {}",
+            std::process::id(),
+            socket.display()
+        ),
     );
 
     let (msg_tx, mut msg_rx) = mpsc::channel::<Msg>(64);
@@ -998,7 +1120,7 @@ pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Resu
                 if finished && let Some(pos) = restarts.iter().position(|r| r == &id) {
                     restarts.remove(pos);
                     if let Err(e) = d.start(&id) {
-                        d.emit_log("error", format!("{id}: перезапуск не удался: {e}"));
+                        d.emit_log("error", tf!("{id}: перезапуск не удался: {e}", "{id}: restart failed: {e}"));
                     }
                 }
             }
@@ -1010,7 +1132,7 @@ pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Resu
                         Ok(id) if d.entries.get(&id).is_some_and(|e| e.running.is_some()) => match d.stop(&id) {
                             Ok(_) => {
                                 restarts.push(id.clone());
-                                Response::Ok { message: format!("{id}: перезапускается") }
+                                Response::Ok { message: tf!("{id}: перезапускается", "{id}: restarting") }
                             }
                             Err(message) => Response::Error { message },
                         },
@@ -1059,7 +1181,7 @@ pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Resu
     let _ = fs::remove_file(&socket);
     if let Some((reply, written)) = shutdown_reply {
         let _ = reply.send(Response::Ok {
-            message: "демон остановлен".into(),
+            message: t!("демон остановлен", "daemon stopped").into(),
         });
         // Returning drops the runtime and with it the connection task: let it write first.
         let _ = tokio::time::timeout(Duration::from_secs(1), written).await;
@@ -1093,7 +1215,7 @@ async fn serve(stream: UnixStream, msg_tx: mpsc::Sender<Msg>) {
                 let _ = write_json(
                     &mut write,
                     &Response::Error {
-                        message: format!("непонятный запрос: {e}"),
+                        message: tf!("непонятный запрос: {e}", "malformed request: {e}"),
                     },
                 )
                 .await;
@@ -1120,7 +1242,7 @@ async fn serve(stream: UnixStream, msg_tx: mpsc::Sender<Msg>) {
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             let ev = Event::Log {
                                 level: "warn".into(),
-                                message: format!("пропущено событий: {n}"),
+                                message: tf!("пропущено событий: {n}", "{n} events dropped"),
                                 at: now(),
                             };
                             if write_json(&mut write, &Response::Event(ev)).await.is_err() {

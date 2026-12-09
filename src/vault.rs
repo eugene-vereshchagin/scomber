@@ -13,20 +13,43 @@ use zeroize::Zeroize;
 
 use crate::fsutil;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum VaultError {
-    #[error("неверный мастер-пароль")]
     WrongPassword,
-    #[error("хранилище {0} уже существует")]
     Exists(PathBuf),
-    #[error("хранилища ещё нет")]
     Missing,
-    #[error("хранилище повреждено: {0}")]
     Corrupt(String),
-    #[error("не удалось записать хранилище: {0}")]
     Write(String),
-    #[error("{0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for VaultError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            VaultError::WrongPassword => t!("неверный мастер-пароль", "wrong master password").to_string(),
+            VaultError::Exists(p) => tf!("хранилище {} уже существует", "vault {} already exists", p.display()),
+            VaultError::Missing => t!("хранилища ещё нет", "there is no vault yet").to_string(),
+            VaultError::Corrupt(e) => tf!("хранилище повреждено: {e}", "the vault is damaged: {e}"),
+            VaultError::Write(e) => tf!("не удалось записать хранилище: {e}", "cannot write the vault: {e}"),
+            VaultError::Io(e) => e.to_string(),
+        };
+        f.write_str(&s)
+    }
+}
+
+impl std::error::Error for VaultError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            VaultError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for VaultError {
+    fn from(e: std::io::Error) -> Self {
+        VaultError::Io(e)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,8 +64,8 @@ pub enum EntryKind {
 impl EntryKind {
     pub fn label(self) -> &'static str {
         match self {
-            EntryKind::Password => "пароль",
-            EntryKind::Passphrase => "парольная фраза ключа",
+            EntryKind::Password => t!("пароль", "password"),
+            EntryKind::Passphrase => t!("парольная фраза ключа", "key passphrase"),
         }
     }
 }

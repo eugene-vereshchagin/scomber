@@ -54,8 +54,12 @@ pub struct ImportReport {
 
 /// Merge a Tynec config (JSON text) into the library. Nothing is saved here.
 pub fn import(json: &str, library: &mut Library) -> Result<ImportReport, LibraryError> {
-    let config: TynecConfig =
-        serde_json::from_str(json).map_err(|e| LibraryError::Edit(format!("config.json Tynec не читается: {e}")))?;
+    let config: TynecConfig = serde_json::from_str(json).map_err(|e| {
+        LibraryError::Edit(tf!(
+            "config.json Tynec не читается: {e}",
+            "cannot read Tynec config.json: {e}"
+        ))
+    })?;
     let mut report = ImportReport::default();
 
     for old in config.tunnels {
@@ -70,9 +74,9 @@ pub fn import(json: &str, library: &mut Library) -> Result<ImportReport, Library
             continue;
         }
         if old.ssh_password.as_deref().is_some_and(|p| !p.is_empty()) {
-            report.warnings.push(format!(
-                "{label}: в старом конфиге есть ssh_password — он НЕ перенесён; сохраните пароль для {key} в хранилище Scomber, \
-                 а из ~/.config/tynec/config.json его лучше удалить"
+            report.warnings.push(tf!("{label}: в старом конфиге есть ssh_password — он НЕ перенесён; сохраните пароль для {key} в хранилище Scomber, \
+                 а из ~/.config/tynec/config.json его лучше удалить", "{label}: the old config has ssh_password — it was NOT imported; save the password for {key} in the Scomber vault \
+                 and better remove it from ~/.config/tynec/config.json"
             ));
         }
 
@@ -97,8 +101,9 @@ pub fn import(json: &str, library: &mut Library) -> Result<ImportReport, Library
                 .map(|t| t.identity.iter().any(|i| i == k))
                 .unwrap_or(false);
             if !known {
-                report.warnings.push(format!(
-                    "{label}: ключ {k} не добавлен к уже существующей цели {key}; проверьте identity вручную"
+                report.warnings.push(tf!(
+                    "{label}: ключ {k} не добавлен к уже существующей цели {key}; проверьте identity вручную",
+                    "{label}: key {k} not added to the existing target {key}; check identity by hand"
                 ));
             }
         }
@@ -107,9 +112,11 @@ pub fn import(json: &str, library: &mut Library) -> Result<ImportReport, Library
             .target(&key)
             .is_some_and(|t| t.tunnels.iter().any(|t| t.bind == tunnel.bind));
         if exists {
-            report
-                .skipped
-                .push(format!("{label}: у {key} уже есть туннель {}", tunnel.bind));
+            report.skipped.push(tf!(
+                "{label}: у {key} уже есть туннель {}",
+                "{label}: {key} already has tunnel {}",
+                tunnel.bind
+            ));
             continue;
         }
         match library.add_tunnel(&key, &tunnel) {
@@ -123,7 +130,7 @@ pub fn import(json: &str, library: &mut Library) -> Result<ImportReport, Library
 
 fn build_tunnel(old: &TynecTunnel) -> Result<Tunnel, String> {
     if old.local_port == 0 || old.remote_port == 0 {
-        return Err("порт 0".into());
+        return Err(t!("порт 0", "port 0").into());
     }
     let dest = Endpoint::parse(
         &format!("{}:{}", bracket(old.remote_host.trim()), old.remote_port),
@@ -151,7 +158,11 @@ fn build_tunnel(old: &TynecTunnel) -> Result<Tunnel, String> {
         dest: Some(dest),
         autostart: false,
         reconnect: true,
-        comment: format!("{}\n(импортировано из Tynec)", old.name.trim()),
+        comment: tf!(
+            "{}\n(импортировано из Tynec)",
+            "{}\n(imported from Tynec)",
+            old.name.trim()
+        ),
         knock,
     })
 }

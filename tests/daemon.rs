@@ -29,6 +29,8 @@ struct Env {
 impl Env {
     /// `fake`: SCOMBER_FAKE_SSH directives for every ssh this daemon starts.
     fn new(library: &str, fake: &str, settings: &str) -> Self {
+        // Messages built in this process (describe(), client errors) are compared in Russian.
+        scomber::i18n::set(scomber::i18n::Lang::Ru);
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().to_path_buf();
         fs::create_dir_all(home.join(".config/scomber")).unwrap();
@@ -65,6 +67,7 @@ impl Env {
         Command::new(env!("CARGO_BIN_EXE_scomber"))
             .arg("daemon")
             .env_clear()
+            .env("SCOMBER_LANG", "ru")
             .env("HOME", &self.home)
             .env("PATH", "/usr/bin:/bin")
             .env("XDG_RUNTIME_DIR", self.home.join("run"))

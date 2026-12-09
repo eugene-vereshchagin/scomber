@@ -1,5 +1,8 @@
 //! Scomber: SSH targets, tunnels and sessions manager.
 
+#[macro_use]
+pub mod i18n;
+
 pub mod askpass;
 pub mod daemon;
 pub mod db;

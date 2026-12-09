@@ -53,18 +53,24 @@ impl FromStr for TargetKey {
 
     /// Parse `user@host`, `user@host:port`, `user@[v6]:port`.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (user, rest) = s
-            .split_once('@')
-            .ok_or_else(|| format!("«{s}»: ожидается user@host[:port]"))?;
+        let (user, rest) = s.split_once('@').ok_or_else(|| {
+            tf!(
+                "«{s}»: ожидается user@host[:port]",
+                "\"{s}\": expected user@host[:port]"
+            )
+        })?;
         let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
-            let (host, tail) = v6
-                .split_once(']')
-                .ok_or_else(|| format!("«{s}»: не закрыта скобка IPv6-адреса"))?;
+            let (host, tail) = v6.split_once(']').ok_or_else(|| {
+                tf!(
+                    "«{s}»: не закрыта скобка IPv6-адреса",
+                    "\"{s}\": the IPv6 address bracket is not closed"
+                )
+            })?;
             let port = match tail {
                 "" => DEFAULT_SSH_PORT,
                 t => parse_port(
                     t.strip_prefix(':')
-                        .ok_or_else(|| format!("«{s}»: после ] ожидается :port"))?,
+                        .ok_or_else(|| tf!("«{s}»: после ] ожидается :port", "\"{s}\": expected :port after ]"))?,
                 )?,
             };
             (host.to_string(), port)
@@ -82,7 +88,10 @@ impl FromStr for TargetKey {
 
 fn parse_port(s: &str) -> Result<u16, String> {
     match s.parse::<u16>() {
-        Ok(0) | Err(_) => Err(format!("порт «{s}» должен быть числом 1–65535")),
+        Ok(0) | Err(_) => Err(tf!(
+            "порт «{s}» должен быть числом 1–65535",
+            "port \"{s}\" must be a number 1–65535"
+        )),
         Ok(p) => Ok(p),
     }
 }
@@ -92,13 +101,19 @@ fn parse_port(s: &str) -> Result<u16, String> {
 /// turn into `-oProxyCommand=…`.
 fn check_word(value: &str, field: &str) -> Result<(), String> {
     if value.is_empty() {
-        return Err(format!("поле {field} не может быть пустым"));
+        return Err(tf!("поле {field} не может быть пустым", "{field} cannot be empty"));
     }
     if value.starts_with('-') {
-        return Err(format!("поле {field} не может начинаться с «-»: «{value}»"));
+        return Err(tf!(
+            "поле {field} не может начинаться с «-»: «{value}»",
+            "{field} cannot start with \"-\": \"{value}\""
+        ));
     }
     if let Some(c) = value.chars().find(|c| c.is_whitespace() || c.is_control()) {
-        return Err(format!("поле {field} содержит недопустимый символ {c:?}: «{value}»"));
+        return Err(tf!(
+            "поле {field} содержит недопустимый символ {c:?}: «{value}»",
+            "{field} contains a forbidden character {c:?}: \"{value}\""
+        ));
     }
     Ok(())
 }
@@ -106,7 +121,10 @@ fn check_word(value: &str, field: &str) -> Result<(), String> {
 pub fn validate_user(user: &str) -> Result<(), String> {
     check_word(user, "user")?;
     if user.contains('@') || user.contains(':') {
-        return Err(format!("поле user не может содержать «@» или «:»: «{user}»"));
+        return Err(tf!(
+            "поле user не может содержать «@» или «:»: «{user}»",
+            "user cannot contain \"@\" or \":\": \"{user}\""
+        ));
     }
     Ok(())
 }
@@ -114,7 +132,10 @@ pub fn validate_user(user: &str) -> Result<(), String> {
 pub fn validate_host(host: &str, field: &str) -> Result<(), String> {
     check_word(host, field)?;
     if host.contains('@') || host.contains('/') || host.contains('[') || host.contains(']') {
-        return Err(format!("поле {field}: «{host}» не похоже на имя хоста или IP"));
+        return Err(tf!(
+            "поле {field}: «{host}» не похоже на имя хоста или IP",
+            "{field}: \"{host}\" does not look like a host name or IP"
+        ));
     }
     Ok(())
 }
@@ -133,8 +154,9 @@ impl Endpoint {
         if let Some(v6) = s.strip_prefix('[') {
             let (host, tail) = v6
                 .split_once("]:")
-                .ok_or_else(|| format!("«{s}»: ожидается [IPv6]:port"))?;
-            host.parse::<IpAddr>().map_err(|_| format!("«{host}» не IPv6-адрес"))?;
+                .ok_or_else(|| tf!("«{s}»: ожидается [IPv6]:port", "\"{s}\": expected [IPv6]:port"))?;
+            host.parse::<IpAddr>()
+                .map_err(|_| tf!("«{host}» не IPv6-адрес", "\"{host}\" is not an IPv6 address"))?;
             return Ok(Self {
                 host: host.to_string(),
                 port: parse_port(tail)?,
@@ -143,9 +165,12 @@ impl Endpoint {
         match s.rsplit_once(':') {
             Some((host, port)) => {
                 if host.contains(':') {
-                    return Err(format!("«{s}»: IPv6-адрес пишется в скобках: [::1]:port"));
+                    return Err(tf!(
+                        "«{s}»: IPv6-адрес пишется в скобках: [::1]:port",
+                        "\"{s}\": write an IPv6 address in brackets: [::1]:port"
+                    ));
                 }
-                validate_host(host, "адрес")?;
+                validate_host(host, t!("адрес", "address"))?;
                 Ok(Self {
                     host: host.to_string(),
                     port: parse_port(port)?,
@@ -156,7 +181,7 @@ impl Endpoint {
                     host: host.to_string(),
                     port: parse_port(s)?,
                 }),
-                None => Err(format!("«{s}»: ожидается host:port")),
+                None => Err(tf!("«{s}»: ожидается host:port", "\"{s}\": expected host:port")),
             },
         }
     }
@@ -226,7 +251,12 @@ impl FromStr for KnockHit {
                 match proto.to_ascii_lowercase().as_str() {
                     "tcp" => KnockProto::Tcp,
                     "udp" => KnockProto::Udp,
-                    other => return Err(format!("протокол knock «{other}»: ожидается tcp или udp")),
+                    other => {
+                        return Err(tf!(
+                            "протокол knock «{other}»: ожидается tcp или udp",
+                            "knock protocol \"{other}\": expected tcp or udp"
+                        ));
+                    }
                 },
             ),
         };

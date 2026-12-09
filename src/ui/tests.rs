@@ -782,3 +782,28 @@ fn audit_window_shows_usage_and_filters_unused() {
         "only unused: {s}"
     );
 }
+
+// ---- English ----
+
+#[test]
+fn english_interface() {
+    crate::i18n::with(crate::i18n::Lang::En, || {
+        let mut t = T::new();
+        let s = t.draw();
+        assert!(s.lines().next().unwrap().contains("File  Targets  Tunnels  Windows  Help"), "{s}");
+        assert!(s.contains(" Library ") && s.contains("Target / tunnel") && s.contains("F1 Help"), "{s}");
+        t.mods(KeyCode::Char('f'), KeyModifiers::ALT);
+        let s = t.draw();
+        assert!(s.contains("Reload library") && s.contains("Password vault…"), "{s}");
+        t.key(KeyCode::Esc);
+        // Alt + the key that is F in the Russian layout.
+        t.mods(KeyCode::Char('а'), KeyModifiers::ALT);
+        assert!(t.draw().contains("Reload library"), "Russian layout opens the same menu");
+        t.key(KeyCode::Esc).key(KeyCode::F(1));
+        let s = t.draw();
+        assert!(s.contains(" Keys ") && s.contains("choose a target or tunnel"), "{s}");
+        t.key(KeyCode::Esc).key(KeyCode::F(7));
+        assert_eq!(t.app.top_dialog_title().as_deref(), Some("New target"));
+        assert!(t.draw().contains("Target — user@host or user@host:port"), "{}", t.draw());
+    });
+}

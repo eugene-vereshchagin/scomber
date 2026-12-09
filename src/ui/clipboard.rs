@@ -37,7 +37,7 @@ impl Clipboard for SystemClipboard {
         {
             return Ok(());
         }
-        osc52(text).map_err(|e| format!("буфер обмена недоступен: {e}"))
+        osc52(text).map_err(|e| tf!("буфер обмена недоступен: {e}", "clipboard unavailable: {e}"))
     }
 
     fn get(&mut self) -> Option<String> {

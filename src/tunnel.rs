@@ -134,13 +134,13 @@ impl Phase {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Phase::Stopped => "остановлен",
+            Phase::Stopped => t!("остановлен", "stopped"),
             Phase::Knocking => "knock",
-            Phase::Connecting => "подключение",
-            Phase::Up => "работает",
-            Phase::Backoff => "переподключение",
-            Phase::Failed => "ошибка",
-            Phase::Stopping => "остановка",
+            Phase::Connecting => t!("подключение", "connecting"),
+            Phase::Up => t!("работает", "up"),
+            Phase::Backoff => t!("переподключение", "reconnecting"),
+            Phase::Failed => t!("ошибка", "failed"),
+            Phase::Stopping => t!("остановка", "stopping"),
         }
     }
 }
@@ -335,7 +335,10 @@ async fn one_attempt(
             Some(p) => format!("{comm} (PID {p})"),
             None => comm,
         };
-        return ended(format!("порт {bind} уже занят: {who}"));
+        return ended(tf!(
+            "порт {bind} уже занят: {who}",
+            "port {bind} is already in use: {who}"
+        ));
     }
 
     if let Some(knock) = &spec.tunnel.knock {
@@ -364,7 +367,13 @@ async fn one_attempt(
         .process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return ended(format!("не удалось запустить {}: {e}", settings.ssh_program)),
+        Err(e) => {
+            return ended(tf!(
+                "не удалось запустить {}: {e}",
+                "cannot start {}: {e}",
+                settings.ssh_program
+            ));
+        }
     };
     let pid = child.id().unwrap_or(0);
     let log = Arc::new(Mutex::new(LogState::default()));
@@ -374,8 +383,11 @@ async fn one_attempt(
     let reason_from = |log: &Arc<Mutex<LogState>>, status: Option<std::process::ExitStatus>| {
         let st = log.lock().expect("log state");
         sshlog::failure_reason(st.recent.iter()).unwrap_or_else(|| match status.and_then(|s| s.code()) {
-            Some(c) => format!("ssh завершился с кодом {c} без сообщения"),
-            None => "ssh завершился без сообщения".into(),
+            Some(c) => tf!(
+                "ssh завершился с кодом {c} без сообщения",
+                "ssh exited with code {c} and no message"
+            ),
+            None => t!("ssh завершился без сообщения", "ssh exited with no message").into(),
         })
     };
 
@@ -408,8 +420,8 @@ async fn one_attempt(
                     let _ = drain.await;
                     let detail = sshlog::failure_reason(log.lock().expect("log state").recent.iter());
                     return ended(match detail {
-                        Some(d) => format!("проброс {bind} не появился за отведённое время; ssh: {d}"),
-                        None => format!("проброс {bind} не появился за отведённое время"),
+                        Some(d) => tf!("проброс {bind} не появился за отведённое время; ssh: {d}", "forward {bind} did not appear in time; ssh: {d}"),
+                        None => tf!("проброс {bind} не появился за отведённое время", "forward {bind} did not appear in time"),
                     });
                 }
             }

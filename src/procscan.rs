@@ -32,12 +32,12 @@ impl Kind {
     pub fn label(self) -> &'static str {
         match self {
             Kind::Shell => "shell",
-            Kind::Tunnel => "туннель",
+            Kind::Tunnel => t!("туннель", "tunnel"),
             Kind::Scp => "scp",
             Kind::Sftp => "sftp",
             Kind::Rsync => "rsync",
             Kind::Sshfs => "sshfs",
-            Kind::Master => "мастер-соединение",
+            Kind::Master => t!("мастер-соединение", "master connection"),
             Kind::Other => "ssh",
         }
     }
@@ -398,7 +398,11 @@ fn identify(pid: u32, comm_kind: Kind, ssh_program: &str) -> Option<Identified> 
         let path = argv[0].trim_start_matches("ssh: ").trim_end_matches("[mux]").trim();
         let name = path.rsplit('/').next().unwrap_or(path);
         let key = mux_target(name)?;
-        return Some((Kind::Master, key, "неизвестно (мастер-соединение)".into()));
+        return Some((
+            Kind::Master,
+            key,
+            t!("неизвестно (мастер-соединение)", "unknown (master connection)").into(),
+        ));
     }
     // The ssh under scp/rsync/sftp/sshfs is shown as its parent.
     if comm_kind == Kind::Shell
@@ -418,10 +422,12 @@ fn identify(pid: u32, comm_kind: Kind, ssh_program: &str) -> Option<Identified> 
     let r = resolve(ssh_program, &parsed)?;
     let key = TargetKey::new(r.user.clone(), r.host.clone(), r.port);
     let guess = match (parsed.identity.as_slice(), r.identities_only) {
-        ([one], true) => format!("вероятно ключ {one}"),
-        ([one], false) => format!("вероятно ключ {one} (или agent)"),
-        _ if r.identities_only && r.identity_files.len() == 1 => format!("вероятно ключ {}", r.identity_files[0]),
-        _ => "неизвестно".into(),
+        ([one], true) => tf!("вероятно ключ {one}", "probably key {one}"),
+        ([one], false) => tf!("вероятно ключ {one} (или agent)", "probably key {one} (or agent)"),
+        _ if r.identities_only && r.identity_files.len() == 1 => {
+            tf!("вероятно ключ {}", "probably key {}", r.identity_files[0])
+        }
+        _ => t!("неизвестно", "unknown").into(),
     };
     Some((comm_kind_or(parsed.kind, comm_kind), key, guess))
 }

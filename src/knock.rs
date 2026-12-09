@@ -16,9 +16,21 @@ const HIT_TIMEOUT: Duration = Duration::from_millis(150);
 pub async fn send(knock: &Knock) -> Result<String, String> {
     let addr: SocketAddr = lookup_host((knock.host.as_str(), 0))
         .await
-        .map_err(|e| format!("knock: не удалось разрешить {}: {e}", knock.host))?
+        .map_err(|e| {
+            tf!(
+                "knock: не удалось разрешить {}: {e}",
+                "knock: cannot resolve {}: {e}",
+                knock.host
+            )
+        })?
         .next()
-        .ok_or_else(|| format!("knock: {} не разрешается в адрес", knock.host))?;
+        .ok_or_else(|| {
+            tf!(
+                "knock: {} не разрешается в адрес",
+                "knock: {} does not resolve to an address",
+                knock.host
+            )
+        })?;
 
     for (i, hit) in knock.sequence.iter().enumerate() {
         if i > 0 && knock.delay_ms > 0 {
@@ -34,7 +46,7 @@ pub async fn send(knock: &Knock) -> Result<String, String> {
                 let bind = if target.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
                 let sock = UdpSocket::bind(bind)
                     .await
-                    .map_err(|e| format!("knock: UDP-сокет: {e}"))?;
+                    .map_err(|e| tf!("knock: UDP-сокет: {e}", "knock: UDP socket: {e}"))?;
                 sock.send_to(&[0u8], target)
                     .await
                     .map_err(|e| format!("knock: {target}/udp: {e}"))?;
@@ -44,8 +56,9 @@ pub async fn send(knock: &Knock) -> Result<String, String> {
     if knock.wait_after_ms > 0 {
         tokio::time::sleep(Duration::from_millis(knock.wait_after_ms.into())).await;
     }
-    Ok(format!(
+    Ok(tf!(
         "knock: {} ударов по {} отправлено",
+        "knock: {} knocks sent to {}",
         knock.sequence.len(),
         knock.host
     ))

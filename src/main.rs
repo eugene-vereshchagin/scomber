@@ -2,8 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Context;
-use clap::CommandFactory;
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use scomber::daemon;
 use scomber::db::Db;
@@ -12,47 +11,140 @@ use scomber::ipc::{Client, DaemonStatus, Request, Response};
 use scomber::library::Library;
 use scomber::paths::Paths;
 use scomber::tunnel::Phase;
+use scomber::{t, tf};
 
+// Texts here are English; `localize` puts the Russian ones over them.
 #[derive(Parser)]
-#[command(name = "scomber", version, about = "Менеджер SSH-целей, туннелей и сессий")]
+#[command(name = "scomber", version, about = "SSH targets, tunnels and sessions manager")]
+#[command(disable_help_flag = true, disable_version_flag = true)]
 struct Cli {
-    /// Другой файл библиотеки вместо ~/.config/scomber/library.toml
+    /// Another library file instead of ~/.config/scomber/library.toml
     #[arg(long, global = true, value_name = "FILE")]
     library: Option<PathBuf>,
+    /// Print help
+    #[arg(short, long, global = true, action = ArgAction::Help)]
+    help: Option<bool>,
+    /// Print version
+    #[arg(short = 'V', long, action = ArgAction::Version)]
+    version: Option<bool>,
     #[command(subcommand)]
     command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Показать цели и туннели с комментариями
+    /// List targets and tunnels with their comments
     List,
-    /// Проверить library.toml и показать все ошибки с номерами строк
+    /// Check library.toml and show every error with its line
     Check,
-    /// Перенести туннели из config.json Tynec (пароли не переносятся)
+    /// Bring tunnels over from Tynec's config.json (passwords are not imported)
     ImportTynec {
-        /// Путь к config.json; по умолчанию ~/.config/tynec/config.json
+        /// Path to config.json; ~/.config/tynec/config.json by default
         file: Option<PathBuf>,
-        /// Только показать, что будет добавлено, ничего не записывая
+        /// Only show what would be added, write nothing
         #[arg(long)]
         dry_run: bool,
     },
-    /// Показать, где Scomber хранит файлы
+    /// Show where Scomber keeps its files
     Paths,
-    /// Запустить демон в этом терминале (для systemd: `scomber daemon`)
+    /// Run the daemon in this terminal (for systemd: `scomber daemon`)
     Daemon,
-    /// Состояние туннелей
+    /// Tunnel states
     Status,
-    /// Поднять туннель: user@host#bind, номер локального порта или цель с одним туннелем
+    /// Start a tunnel: user@host#bind, a local port number or a target with one tunnel
     Up { selector: String },
-    /// Остановить туннель
+    /// Stop a tunnel
     Down { selector: String },
-    /// Перезапустить туннель (например, после правки библиотеки)
+    /// Restart a tunnel (for example after editing the library)
     Restart { selector: String },
-    /// Перечитать library.toml в работающем демоне
+    /// Reload library.toml in the running daemon
     Reload,
-    /// Остановить демон и все его туннели
+    /// Stop the daemon and all its tunnels
     Shutdown,
+}
+
+/// The command line in the chosen language (also used for man pages).
+pub fn cli_command() -> clap::Command {
+    localize(Cli::command())
+}
+
+// i18n: russian overlay begin
+fn localize(cmd: clap::Command) -> clap::Command {
+    if scomber::i18n::en() {
+        return cmd;
+    }
+    let sub = |name: &str, about: &'static str| {
+        let name = name.to_string();
+        move |c: clap::Command| c.mut_subcommand(name.clone(), |s| s.about(about))
+    };
+    let mut cmd = cmd
+        .about("Менеджер SSH-целей, туннелей и сессий")
+        .help_template("{about-with-newline}\nИспользование: {usage}\n\n{all-args}{after-help}")
+        .subcommand_help_heading("Команды")
+        .next_help_heading("Параметры")
+        .mut_arg("library", |a| {
+            a.help("Другой файл библиотеки вместо ~/.config/scomber/library.toml")
+                .help_heading("Параметры")
+        })
+        .mut_arg("help", |a| a.help("Показать справку").help_heading("Параметры"))
+        .mut_arg("version", |a| a.help("Показать версию").help_heading("Параметры"));
+    for (name, about) in [
+        ("list", "Показать цели и туннели с комментариями"),
+        ("check", "Проверить library.toml и показать все ошибки с номерами строк"),
+        (
+            "import-tynec",
+            "Перенести туннели из config.json Tynec (пароли не переносятся)",
+        ),
+        ("paths", "Показать, где Scomber хранит файлы"),
+        (
+            "daemon",
+            "Запустить демон в этом терминале (для systemd: `scomber daemon`)",
+        ),
+        ("status", "Состояние туннелей"),
+        (
+            "up",
+            "Поднять туннель: user@host#bind, номер локального порта или цель с одним туннелем",
+        ),
+        ("down", "Остановить туннель"),
+        ("restart", "Перезапустить туннель (например, после правки библиотеки)"),
+        ("reload", "Перечитать library.toml в работающем демоне"),
+        ("shutdown", "Остановить демон и все его туннели"),
+    ] {
+        cmd = sub(name, about)(cmd);
+    }
+    let names: Vec<String> = cmd.get_subcommands().map(|s| s.get_name().to_string()).collect();
+    for name in names {
+        cmd = cmd.mut_subcommand(name, |s| {
+            s.help_template("{about-with-newline}\nИспользование: {usage}\n\n{all-args}{after-help}")
+                .mut_args(|a| {
+                    let heading = if a.is_positional() {
+                        "Аргументы"
+                    } else {
+                        "Параметры"
+                    };
+                    a.help_heading(heading)
+                })
+        });
+    }
+    cmd.mut_subcommand("import-tynec", |s| {
+        s.mut_arg("file", |a| {
+            a.help("Путь к config.json; по умолчанию ~/.config/tynec/config.json")
+        })
+        .mut_arg("dry_run", |a| {
+            a.help("Только показать, что будет добавлено, ничего не записывая")
+        })
+    })
+}
+
+// i18n: russian overlay end
+
+/// Language: SCOMBER_LANG, then `language` in settings.toml, then the locale.
+fn choose_language() {
+    let setting = Paths::from_env()
+        .ok()
+        .and_then(|p| scomber::settings::Settings::load(&p.settings_file()).ok())
+        .map(|s| s.language);
+    scomber::i18n::set(scomber::i18n::from_env(setting.as_deref()));
 }
 
 fn main() -> ExitCode {
@@ -66,7 +158,11 @@ fn main() -> ExitCode {
             return ExitCode::from(scomber::askpass::run_client(prompt) as u8);
         }
     }
-    let cli = Cli::parse();
+    choose_language();
+    let cli = match Cli::from_arg_matches(&cli_command().get_matches()) {
+        Ok(c) => c,
+        Err(e) => e.exit(),
+    };
     match run(cli) {
         Ok(code) => code,
         Err(e) => {
@@ -86,25 +182,51 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Some(Command::Paths) => {
-            println!("библиотека : {}", library_path.display());
-            println!("настройки  : {}", paths.settings_file().display());
-            println!("хранилище  : {}", paths.vault_file().display());
-            println!("журнал     : {}", paths.database_file().display());
-            println!("логи ssh   : {}", paths.ssh_log_dir().display());
-            println!("сокет      : {}", paths.daemon_socket().display());
+            println!("{}", tf!("библиотека : {}", "library  : {}", library_path.display()));
+            println!(
+                "{}",
+                tf!("настройки  : {}", "settings : {}", paths.settings_file().display())
+            );
+            println!(
+                "{}",
+                tf!("хранилище  : {}", "vault    : {}", paths.vault_file().display())
+            );
+            println!(
+                "{}",
+                tf!("журнал     : {}", "journal  : {}", paths.database_file().display())
+            );
+            println!(
+                "{}",
+                tf!("логи ssh   : {}", "ssh logs : {}", paths.ssh_log_dir().display())
+            );
+            println!(
+                "{}",
+                tf!("сокет      : {}", "socket   : {}", paths.daemon_socket().display())
+            );
             Ok(ExitCode::SUCCESS)
         }
         Some(Command::Check) => {
             let lib = Library::load(&library_path)?;
             if !lib.exists_on_disk() {
-                println!("{}: файла нет — библиотека пуста", library_path.display());
+                println!(
+                    "{}",
+                    tf!(
+                        "{}: файла нет — библиотека пуста",
+                        "{}: no file — the library is empty",
+                        library_path.display()
+                    )
+                );
             } else {
                 let tunnels: usize = lib.targets().iter().map(|t| t.tunnels.len()).sum();
                 println!(
-                    "{}: ошибок нет; целей {}, туннелей {}",
-                    library_path.display(),
-                    lib.targets().len(),
-                    tunnels
+                    "{}",
+                    tf!(
+                        "{}: ошибок нет; целей {}, туннелей {}",
+                        "{}: no errors; {} targets, {} tunnels",
+                        library_path.display(),
+                        lib.targets().len(),
+                        tunnels
+                    )
                 );
             }
             Ok(ExitCode::SUCCESS)
@@ -113,13 +235,20 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let lib = Library::load(&library_path)?;
             let db = Db::open(&paths.database_file()).ok();
             if lib.targets().is_empty() {
-                println!("Библиотека пуста ({}).", library_path.display());
+                println!(
+                    "{}",
+                    tf!(
+                        "Библиотека пуста ({}).",
+                        "The library is empty ({}).",
+                        library_path.display()
+                    )
+                );
             }
             for t in lib.targets() {
                 let usage = db
                     .as_ref()
                     .and_then(|db| db.usage(&t.key.to_string()).ok().flatten())
-                    .map(|(last, n)| format!("  [{n} раз, последний {}]", fmt_time(last)))
+                    .map(|(last, n)| tf!("  [{n} раз, последний {}]", "  [{n} times, last {}]", fmt_time(last)))
                     .unwrap_or_default();
                 println!("{}{usage}", t.key);
                 print_comment(&t.comment, "    ");
@@ -150,7 +279,13 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Some(Command::Status) => {
             let Some(mut c) = connect(&paths, false, &library_path)? else {
-                println!("Демон не запущен. Туннели поднимает `scomber up …` (демон стартует сам).");
+                println!(
+                    "{}",
+                    tf!(
+                        "Демон не запущен. Туннели поднимает `scomber up …` (демон стартует сам).",
+                        "The daemon is not running. `scomber up …` brings tunnels up (the daemon starts by itself)."
+                    )
+                );
                 return Ok(ExitCode::SUCCESS);
             };
             print_status(&status(&mut c)?);
@@ -170,53 +305,64 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Some(Command::Down { selector }) => {
             let Some(mut c) = connect(&paths, false, &library_path)? else {
-                anyhow::bail!("демон не запущен — значит, и туннелей нет");
+                anyhow::bail!(tf!(
+                    "демон не запущен — значит, и туннелей нет",
+                    "the daemon is not running — so there are no tunnels"
+                ));
             };
             let msg = expect_ok(c.request(&Request::Down { selector })?)?;
             wait_for(&mut c, &msg, false)
         }
         Some(Command::Reload) => {
             let Some(mut c) = connect(&paths, false, &library_path)? else {
-                anyhow::bail!("демон не запущен");
+                anyhow::bail!(tf!("демон не запущен", "the daemon is not running"));
             };
             println!("{}", expect_ok(c.request(&Request::Reload)?)?);
             Ok(ExitCode::SUCCESS)
         }
         Some(Command::Shutdown) => {
             let Some(mut c) = connect(&paths, false, &library_path)? else {
-                println!("Демон не запущен.");
+                println!("{}", tf!("Демон не запущен.", "The daemon is not running."));
                 return Ok(ExitCode::SUCCESS);
             };
             println!("{}", expect_ok(c.request(&Request::Shutdown)?)?);
             Ok(ExitCode::SUCCESS)
         }
         Some(Command::ImportTynec { file, dry_run }) => {
-            let file = file
-                .or_else(Paths::tynec_config)
-                .context("не удалось определить путь к config.json Tynec; укажите его явно")?;
-            let json =
-                std::fs::read_to_string(&file).with_context(|| format!("не удалось прочитать {}", file.display()))?;
+            let file = file.or_else(Paths::tynec_config).context(t!(
+                "не удалось определить путь к config.json Tynec; укажите его явно",
+                "cannot find the Tynec config.json; give its path"
+            ))?;
+            let json = std::fs::read_to_string(&file)
+                .with_context(|| tf!("не удалось прочитать {}", "cannot read {}", file.display()))?;
             let mut lib = Library::load(&library_path)?;
             let report = import_tynec::import(&json, &mut lib)?;
             for t in &report.targets_added {
-                println!("+ цель    {t}");
+                println!("{}", tf!("+ цель    {t}", "+ target  {t}"));
             }
             for t in &report.tunnels_added {
-                println!("+ туннель {t}");
+                println!("{}", tf!("+ туннель {t}", "+ tunnel  {t}"));
             }
             for s in &report.skipped {
-                println!("= пропущено: {s}");
+                println!("{}", tf!("= пропущено: {s}", "= skipped: {s}"));
             }
             for w in &report.warnings {
                 println!("! {w}");
             }
             if report.targets_added.is_empty() && report.tunnels_added.is_empty() {
-                println!("Нечего добавлять.");
+                println!("{}", tf!("Нечего добавлять.", "Nothing to add."));
             } else if dry_run {
-                println!("--dry-run: {} не изменён.", library_path.display());
+                println!(
+                    "{}",
+                    tf!(
+                        "--dry-run: {} не изменён.",
+                        "--dry-run: {} not changed.",
+                        library_path.display()
+                    )
+                );
             } else {
                 lib.save()?;
-                println!("Записано в {}.", library_path.display());
+                println!("{}", tf!("Записано в {}.", "Written to {}.", library_path.display()));
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -254,8 +400,12 @@ fn connect(paths: &Paths, autostart: bool, library: &std::path::Path) -> anyhow:
     let r = scomber::ipc::connect_or_spawn(paths, library, autostart)?;
     if let Some((_, true)) = &r {
         eprintln!(
-            "(демон запущен в фоне, журнал: {})",
-            paths.state_dir.join("daemon.log").display()
+            "{}",
+            tf!(
+                "(демон запущен в фоне, журнал: {})",
+                "(daemon started in the background, log: {})",
+                paths.state_dir.join("daemon.log").display()
+            )
         );
     }
     Ok(r.map(|(c, _)| c))
@@ -265,7 +415,10 @@ fn status(c: &mut Client) -> anyhow::Result<DaemonStatus> {
     match c.request(&Request::Status)? {
         Response::Status(s) => Ok(s),
         Response::Error { message } => anyhow::bail!(message),
-        other => anyhow::bail!("неожиданный ответ демона: {other:?}"),
+        other => anyhow::bail!(tf!(
+            "неожиданный ответ демона: {other:?}",
+            "unexpected daemon answer: {other:?}"
+        )),
     }
 }
 
@@ -273,7 +426,10 @@ fn expect_ok(r: Response) -> anyhow::Result<String> {
     match r {
         Response::Ok { message } => Ok(message),
         Response::Error { message } => anyhow::bail!(message),
-        other => anyhow::bail!("неожиданный ответ демона: {other:?}"),
+        other => anyhow::bail!(tf!(
+            "неожиданный ответ демона: {other:?}",
+            "unexpected daemon answer: {other:?}"
+        )),
     }
 }
 
@@ -286,7 +442,13 @@ fn wait_for(c: &mut Client, started: &str, up: bool) -> anyhow::Result<ExitCode>
     loop {
         let st = status(c)?;
         let Some(t) = st.tunnels.iter().find(|t| t.id.0 == id) else {
-            println!("{id}: туннель исчез из списка");
+            println!(
+                "{}",
+                tf!(
+                    "{id}: туннель исчез из списка",
+                    "{id}: the tunnel disappeared from the list"
+                )
+            );
             return Ok(ExitCode::FAILURE);
         };
         let settled = match (up, t.phase) {
@@ -294,15 +456,21 @@ fn wait_for(c: &mut Client, started: &str, up: bool) -> anyhow::Result<ExitCode>
                 let how = t
                     .auth
                     .as_ref()
-                    .map(|a| format!(", вход: {}", a.describe()))
+                    .map(|a| tf!(", вход: {}", ", login: {}", a.describe()))
                     .unwrap_or_default();
-                println!("{id}: работает, {}{how}", t.route);
+                println!("{}", tf!("{id}: работает, {}{how}", "{id}: up, {}{how}", t.route));
                 return Ok(ExitCode::SUCCESS);
             }
             (true, Phase::Failed) | (true, Phase::Backoff) => {
                 println!(
-                    "{id}: не поднялся: {}",
-                    t.last_error.as_deref().unwrap_or("причина неизвестна")
+                    "{}",
+                    tf!(
+                        "{id}: не поднялся: {}",
+                        "{id}: did not come up: {}",
+                        t.last_error
+                            .as_deref()
+                            .unwrap_or(t!("причина неизвестна", "reason unknown"))
+                    )
                 );
                 return Ok(ExitCode::FAILURE);
             }
@@ -318,7 +486,14 @@ fn wait_for(c: &mut Client, started: &str, up: bool) -> anyhow::Result<ExitCode>
             return Ok(if up { ExitCode::FAILURE } else { ExitCode::SUCCESS });
         }
         if std::time::Instant::now() > deadline {
-            println!("{id}: всё ещё «{}», смотрите scomber status", t.phase.label());
+            println!(
+                "{}",
+                tf!(
+                    "{id}: всё ещё «{}», смотрите scomber status",
+                    "{id}: still \"{}\", see scomber status",
+                    t.phase.label()
+                )
+            );
             return Ok(ExitCode::FAILURE);
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -326,12 +501,27 @@ fn wait_for(c: &mut Client, started: &str, up: bool) -> anyhow::Result<ExitCode>
 }
 
 fn print_status(st: &DaemonStatus) {
-    println!("демон PID {}, версия {}, библиотека {}", st.pid, st.version, st.library);
+    println!(
+        "{}",
+        tf!(
+            "демон PID {}, версия {}, библиотека {}",
+            "daemon PID {}, version {}, library {}",
+            st.pid,
+            st.version,
+            st.library
+        )
+    );
     if let Some(e) = &st.library_error {
-        println!("! библиотека не перечитана, используется прежняя:\n{e}");
+        println!(
+            "{}",
+            tf!(
+                "! библиотека не перечитана, используется прежняя:\n{e}",
+                "! library not reloaded, the previous one is in use:\n{e}"
+            )
+        );
     }
     if st.tunnels.is_empty() {
-        println!("Туннелей нет.");
+        println!("{}", tf!("Туннелей нет.", "No tunnels."));
     }
     let now = daemon::now();
     for t in &st.tunnels {
@@ -343,12 +533,16 @@ fn print_status(st: &DaemonStatus) {
                     .auth
                     .as_ref()
                     .map(|a| a.describe())
-                    .unwrap_or_else(|| "вход: ?".into());
+                    .unwrap_or_else(|| t!("вход: ?", "login: ?").into());
                 line += &format!("  [{age}, {how}, PID {}]", t.pid.unwrap_or(0));
             }
             Phase::Backoff => {
                 let wait = t.retry_at.map(|r| (r - now).max(0)).unwrap_or(0);
-                line += &format!("  [повтор через {wait} с, попытка {}]", t.attempt);
+                line += &tf!(
+                    "  [повтор через {wait} с, попытка {}]",
+                    "  [retry in {wait} s, attempt {}]",
+                    t.attempt
+                );
             }
             _ => {}
         }
@@ -368,7 +562,7 @@ fn print_status(st: &DaemonStatus) {
 fn fmt_duration(secs: i64) -> String {
     let s = secs.max(0);
     if s >= 86_400 {
-        format!("{}д {:02}ч", s / 86_400, s % 86_400 / 3600)
+        tf!("{}д {:02}ч", "{}d {:02}h", s / 86_400, s % 86_400 / 3600)
     } else {
         format!("{:02}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
     }

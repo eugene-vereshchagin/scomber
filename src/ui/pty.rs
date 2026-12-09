@@ -61,7 +61,7 @@ impl Pty {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .context("не удалось открыть псевдотерминал")?;
+            .context(t!("не удалось открыть псевдотерминал", "cannot open a pseudo-terminal"))?;
         let mut cmd = CommandBuilder::new(&argv[0]);
         cmd.args(&argv[1..]);
         cmd.env("TERM", "xterm-256color");
@@ -74,7 +74,7 @@ impl Pty {
         let child = pair
             .slave
             .spawn_command(cmd)
-            .with_context(|| format!("не удалось запустить {}", argv[0]))?;
+            .with_context(|| tf!("не удалось запустить {}", "cannot start {}", argv[0]))?;
         drop(pair.slave);
         let pid = child.process_id();
         let mut reader = pair.master.try_clone_reader()?;

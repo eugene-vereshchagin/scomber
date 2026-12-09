@@ -2,7 +2,7 @@
 
 /// ЙЦУКЕН → QWERTY by key position, lower case.
 pub fn latin(c: char) -> char {
-    const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбюё";
+    const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбюё"; // i18n: data (keyboard layout)
     const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
     let lower = c.to_lowercase().next().unwrap_or(c);
     RU.chars()

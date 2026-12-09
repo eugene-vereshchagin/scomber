@@ -233,6 +233,10 @@ pub fn status_line(buf: &mut Buffer, r: Rect, items: &[&str], note: &str, note_s
     fill(buf, line, " ", pal::STATUS);
     let mut x = line.x + 1;
     for item in items {
+        // A hint that does not fit is left out whole, not cut in the middle.
+        if x + hot_width(item) as u16 > line.right() {
+            break;
+        }
         x = hot_text(
             buf,
             x,

@@ -27,24 +27,61 @@ pub struct Issue {
 impl std::fmt::Display for Issue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.line {
-            Some(l) => write!(f, "строка {l}: {}", self.message),
+            Some(l) => write!(f, "{}", tf!("строка {l}: {}", "line {l}: {}", self.message)),
             None => f.write_str(&self.message),
         }
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum LibraryError {
-    #[error("не удалось прочитать {path}: {source}")]
     Io { path: PathBuf, source: std::io::Error },
-    #[error("{} содержит ошибки:\n{}", path.display(), issues.iter().map(|i| format!("  {i}")).collect::<Vec<_>>().join("\n"))]
     Invalid { path: PathBuf, issues: Vec<Issue> },
-    #[error("{0} изменён вне Scomber после загрузки; перечитайте его, прежде чем сохранять")]
     ChangedOnDisk(PathBuf),
-    #[error("{0}")]
     Edit(String),
-    #[error(transparent)]
-    Other(#[from] anyhow::Error),
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for LibraryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LibraryError::Io { path, source } => {
+                let path = path.display();
+                f.write_str(&tf!(
+                    "не удалось прочитать {path}: {source}",
+                    "cannot read {path}: {source}"
+                ))
+            }
+            LibraryError::Invalid { path, issues } => {
+                let list = issues.iter().map(|i| format!("  {i}")).collect::<Vec<_>>().join("\n");
+                let path = path.display();
+                f.write_str(&tf!("{path} содержит ошибки:\n{list}", "{path} has errors:\n{list}"))
+            }
+            LibraryError::ChangedOnDisk(p) => f.write_str(&tf!(
+                "{} изменён вне Scomber после загрузки; перечитайте его, прежде чем сохранять",
+                "{} changed outside Scomber after loading; reload it before saving",
+                p.display()
+            )),
+            LibraryError::Edit(m) => f.write_str(m),
+            LibraryError::Other(e) => std::fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+impl std::error::Error for LibraryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            LibraryError::Io { source, .. } => Some(source),
+            LibraryError::Other(e) => Some(e.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<anyhow::Error> for LibraryError {
+    fn from(e: anyhow::Error) -> Self {
+        LibraryError::Other(e)
+    }
 }
 
 // ---- raw file shape -------------------------------------------------------
@@ -146,7 +183,10 @@ pub fn parse(text: &str) -> Result<Vec<Target>, Vec<Issue>> {
         let port = match u16::try_from(rt.port) {
             Ok(p) if p != 0 => p,
             _ => {
-                err(format!("port = {}: ожидается 1–65535", rt.port), line);
+                err(
+                    tf!("port = {}: ожидается 1–65535", "port = {}: expected 1–65535", rt.port),
+                    line,
+                );
                 continue;
             }
         };
@@ -156,7 +196,13 @@ pub fn parse(text: &str) -> Result<Vec<Target>, Vec<Issue>> {
             continue;
         }
         if let Some(prev) = seen_targets.insert(key.clone(), line) {
-            err(format!("цель {key} уже описана в строке {prev}"), line);
+            err(
+                tf!(
+                    "цель {key} уже описана в строке {prev}",
+                    "target {key} is already described on line {prev}"
+                ),
+                line,
+            );
             continue;
         }
         if let Some(jump) = &rt.jump {
@@ -165,7 +211,10 @@ pub fn parse(text: &str) -> Result<Vec<Target>, Vec<Issue>> {
                 let hop_host = hop_host.split(':').next().unwrap_or(hop_host);
                 if let Err(m) = validate_host(hop_host, "jump").and_then(|_| {
                     if hop.starts_with('-') {
-                        Err(format!("поле jump не может начинаться с «-»: «{hop}»"))
+                        Err(tf!(
+                            "поле jump не может начинаться с «-»: «{hop}»",
+                            "jump cannot start with \"-\": \"{hop}\""
+                        ))
                     } else {
                         Ok(())
                     }
@@ -176,7 +225,13 @@ pub fn parse(text: &str) -> Result<Vec<Target>, Vec<Issue>> {
         }
         for id in &rt.identity {
             if id.trim().is_empty() || id.starts_with('-') {
-                err(format!("identity: «{id}» не похоже на путь к ключу"), line);
+                err(
+                    tf!(
+                        "identity: «{id}» не похоже на путь к ключу",
+                        "identity: \"{id}\" does not look like a key path"
+                    ),
+                    line,
+                );
             }
         }
 
@@ -193,7 +248,7 @@ pub fn parse(text: &str) -> Result<Vec<Target>, Vec<Issue>> {
             let tline = line_of(text, &st.span());
             let raw = st.into_inner();
             match build_tunnel(raw) {
-                Err(m) => err(format!("туннель цели {key}: {m}"), tline),
+                Err(m) => err(tf!("туннель цели {key}: {m}", "tunnel of {key}: {m}"), tline),
                 Ok(t) => {
                     if t.kind.binds_locally() {
                         let bind_key = (t.bind.host.clone(), t.bind.port);
@@ -208,8 +263,9 @@ pub fn parse(text: &str) -> Result<Vec<Target>, Vec<Issue>> {
                         });
                         if let Some((_, (prev_line, prev_target))) = clash {
                             err(
-                                format!(
+                                tf!(
                                     "порт {} уже занят туннелем цели {prev_target} (строка {prev_line})",
+                                    "port {} is already used by a tunnel of {prev_target} (line {prev_line})",
                                     t.bind
                                 ),
                                 tline,
@@ -218,7 +274,14 @@ pub fn parse(text: &str) -> Result<Vec<Target>, Vec<Issue>> {
                         }
                         local_binds.insert(bind_key, (tline, key.to_string()));
                     } else if !remote_binds.insert(t.bind.clone()) {
-                        err(format!("удалённый порт {} у цели {key} указан дважды", t.bind), tline);
+                        err(
+                            tf!(
+                                "удалённый порт {} у цели {key} указан дважды",
+                                "remote port {} is given twice for {key}",
+                                t.bind
+                            ),
+                            tline,
+                        );
                         continue;
                     }
                     target.tunnels.push(t);
@@ -245,11 +308,18 @@ fn build_tunnel(raw: RawTunnel) -> Result<Tunnel, String> {
     };
     let bind = Endpoint::parse(&raw.bind, bind_default).map_err(|m| format!("bind: {m}"))?;
     let dest = match (raw.kind, raw.dest) {
-        (TunnelKind::Socks, Some(_)) => return Err("у SOCKS-туннеля (kind = \"socks\") не бывает dest".into()),
+        (TunnelKind::Socks, Some(_)) => {
+            return Err(t!(
+                "у SOCKS-туннеля (kind = \"socks\") не бывает dest",
+                "a SOCKS tunnel (kind = \"socks\") has no dest"
+            )
+            .into());
+        }
         (TunnelKind::Socks, None) => None,
         (_, None) => {
-            return Err(format!(
+            return Err(tf!(
                 "для kind = \"{}\" нужно поле dest = \"host:port\"",
+                "kind = \"{}\" needs dest = \"host:port\"",
                 raw.kind.as_str()
             ));
         }
@@ -260,7 +330,7 @@ fn build_tunnel(raw: RawTunnel) -> Result<Tunnel, String> {
         Some(k) => {
             validate_host(&k.host, "knock.host")?;
             if k.sequence.is_empty() {
-                return Err("knock.sequence не может быть пустым".into());
+                return Err(t!("knock.sequence не может быть пустым", "knock.sequence cannot be empty").into());
             }
             let sequence = k
                 .sequence
@@ -299,11 +369,21 @@ pub struct Library {
     targets: Vec<Target>,
 }
 
-const NEW_FILE_HEADER: &str = "\
+fn new_file_header() -> String {
+    t!(
+        "\
 # Библиотека Scomber: SSH-цели и туннели.
 # Цель — это user@host[:port]; что это и зачем, пишите в comment.
 # Файл можно править руками; Scomber сохраняет ваше форматирование и комментарии.
-";
+",
+        "\
+# Scomber library: SSH targets and tunnels.
+# A target is user@host[:port]; write what it is and what for in comment.
+# Edit the file by hand if you like; Scomber keeps your formatting and comments.
+"
+    )
+    .to_string()
+}
 
 impl Library {
     /// Load from `path`; a missing file is an empty library (nothing is written until `save`).
@@ -318,7 +398,7 @@ impl Library {
                 });
             }
         };
-        let text = on_disk.clone().unwrap_or_else(|| NEW_FILE_HEADER.to_string());
+        let text = on_disk.clone().unwrap_or_else(new_file_header);
         let targets = parse(&text).map_err(|issues| LibraryError::Invalid {
             path: path.to_path_buf(),
             issues,
@@ -339,7 +419,7 @@ impl Library {
         Self {
             path: path.to_path_buf(),
             on_disk: None,
-            doc: NEW_FILE_HEADER.parse().expect("header parses"),
+            doc: new_file_header().parse().expect("header parses"),
             targets: Vec::new(),
         }
     }
@@ -408,18 +488,20 @@ impl Library {
     }
 
     fn target_table_mut(&mut self, key: &TargetKey) -> Result<&mut Table, LibraryError> {
-        let idx = self
-            .targets
-            .iter()
-            .position(|t| &t.key == key)
-            .ok_or_else(|| LibraryError::Edit(format!("цели {key} нет в библиотеке")))?;
+        let idx = self.targets.iter().position(|t| &t.key == key).ok_or_else(|| {
+            LibraryError::Edit(tf!("цели {key} нет в библиотеке", "target {key} is not in the library"))
+        })?;
         // Targets are parsed in document order, so the index matches the array position.
         Ok(self.targets_aot().get_mut(idx).expect("index from parse"))
     }
 
     pub fn add_target(&mut self, target: &Target) -> Result<(), LibraryError> {
         if self.target(&target.key).is_some() {
-            return Err(LibraryError::Edit(format!("цель {} уже есть в библиотеке", target.key)));
+            return Err(LibraryError::Edit(tf!(
+                "цель {} уже есть в библиотеке",
+                "target {} is already in the library",
+                target.key
+            )));
         }
         let before = self.doc.clone();
         let mut table = Table::new();
@@ -462,11 +544,9 @@ impl Library {
     }
 
     pub fn remove_target(&mut self, key: &TargetKey) -> Result<(), LibraryError> {
-        let idx = self
-            .targets
-            .iter()
-            .position(|t| &t.key == key)
-            .ok_or_else(|| LibraryError::Edit(format!("цели {key} нет в библиотеке")))?;
+        let idx = self.targets.iter().position(|t| &t.key == key).ok_or_else(|| {
+            LibraryError::Edit(tf!("цели {key} нет в библиотеке", "target {key} is not in the library"))
+        })?;
         let before = self.doc.clone();
         // The file header (comments above the first [[target]], up to a blank line)
         // is stored with that table; keep it when the first target goes away.
@@ -522,7 +602,15 @@ impl Library {
         }
         table["tunnel"]
             .as_array_of_tables_mut()
-            .ok_or_else(|| LibraryError::Edit("tunnel должен быть массивом таблиц [[target.tunnel]]".into()))?
+            .ok_or_else(|| {
+                LibraryError::Edit(
+                    t!(
+                        "tunnel должен быть массивом таблиц [[target.tunnel]]",
+                        "tunnel must be an array of tables [[target.tunnel]]"
+                    )
+                    .into(),
+                )
+            })?
             .push(tunnel_table(tunnel));
         self.commit(before)
     }
@@ -531,7 +619,7 @@ impl Library {
         let idx = self
             .target(key)
             .and_then(|t| t.tunnels.iter().position(|tn| &tn.bind == bind))
-            .ok_or_else(|| LibraryError::Edit(format!("у цели {key} нет туннеля {bind}")))?;
+            .ok_or_else(|| LibraryError::Edit(tf!("у цели {key} нет туннеля {bind}", "{key} has no tunnel {bind}")))?;
         let before = self.doc.clone();
         let table = self.target_table_mut(key)?;
         let aot = table["tunnel"].as_array_of_tables_mut().expect("validated");
@@ -549,7 +637,9 @@ impl Library {
             Some(b) => Some(
                 self.target(key)
                     .and_then(|t| t.tunnels.iter().position(|tn| &tn.bind == b))
-                    .ok_or_else(|| LibraryError::Edit(format!("у цели {key} нет туннеля {b}")))?,
+                    .ok_or_else(|| {
+                        LibraryError::Edit(tf!("у цели {key} нет туннеля {b}", "{key} has no tunnel {b}"))
+                    })?,
             ),
         };
         let before = self.doc.clone();
@@ -573,7 +663,11 @@ impl Library {
     /// (its tunnels and the user's formatting stay). Renaming is allowed.
     pub fn update_target(&mut self, key: &TargetKey, new: &Target) -> Result<(), LibraryError> {
         if &new.key != key && self.target(&new.key).is_some() {
-            return Err(LibraryError::Edit(format!("цель {} уже есть в библиотеке", new.key)));
+            return Err(LibraryError::Edit(tf!(
+                "цель {} уже есть в библиотеке",
+                "target {} is already in the library",
+                new.key
+            )));
         }
         let before = self.doc.clone();
         let table = self.target_table_mut(key)?;
@@ -608,7 +702,7 @@ impl Library {
         let idx = self
             .target(key)
             .and_then(|t| t.tunnels.iter().position(|tn| &tn.bind == bind))
-            .ok_or_else(|| LibraryError::Edit(format!("у цели {key} нет туннеля {bind}")))?;
+            .ok_or_else(|| LibraryError::Edit(tf!("у цели {key} нет туннеля {bind}", "{key} has no tunnel {bind}")))?;
         let before = self.doc.clone();
         let table = self.target_table_mut(key)?;
         let t = table["tunnel"]

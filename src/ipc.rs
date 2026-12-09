@@ -229,7 +229,7 @@ impl Client {
     pub fn read_response(&mut self) -> anyhow::Result<Response> {
         let mut buf = String::new();
         if self.reader.read_line(&mut buf)? == 0 {
-            anyhow::bail!("демон закрыл соединение");
+            anyhow::bail!(tf!("демон закрыл соединение", "the daemon closed the connection"));
         }
         Ok(serde_json::from_str(&buf)?)
     }
@@ -266,7 +266,7 @@ pub fn connect_or_spawn(
         .stderr(log)
         .process_group(0)
         .spawn()
-        .context("не удалось запустить демон")?;
+        .context(t!("не удалось запустить демон", "cannot start the daemon"))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
         if let Ok(c) = Client::connect(&socket) {
@@ -274,5 +274,9 @@ pub fn connect_or_spawn(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    anyhow::bail!("демон не ответил за 5 с; см. {}", log_path.display())
+    anyhow::bail!(tf!(
+        "демон не ответил за 5 с; см. {}",
+        "the daemon did not answer in 5 s; see {}",
+        log_path.display()
+    ))
 }

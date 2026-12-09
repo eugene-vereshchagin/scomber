@@ -25,7 +25,12 @@ impl Paths {
         let home = env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
-            .ok_or_else(|| anyhow::anyhow!("переменная HOME не задана или не абсолютная"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(tf!(
+                    "переменная HOME не задана или не абсолютная",
+                    "HOME is not set or not absolute"
+                ))
+            })?;
         let xdg = |var: &str, fallback: &str| -> PathBuf {
             env::var_os(var)
                 .map(PathBuf::from)

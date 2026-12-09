@@ -104,7 +104,13 @@ pub fn env(token: &str, socket: &Path) -> Vec<(String, String)> {
 /// `scomber` run by ssh as its askpass program: print the answer, or fail.
 pub fn run_client(prompt: &str) -> i32 {
     let (Ok(token), Ok(socket)) = (std::env::var(TOKEN_ENV), std::env::var(SOCKET_ENV)) else {
-        eprintln!("scomber askpass: нет {TOKEN_ENV}/{SOCKET_ENV}");
+        eprintln!(
+            "{}",
+            tf!(
+                "scomber askpass: нет {TOKEN_ENV}/{SOCKET_ENV}",
+                "scomber askpass: {TOKEN_ENV}/{SOCKET_ENV} not set"
+            )
+        );
         return 1;
     };
     // The daemon may be waiting for a person: give it time (it gives up itself after PROMPT_TIMEOUT).

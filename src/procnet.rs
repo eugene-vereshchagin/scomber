@@ -119,7 +119,10 @@ pub fn port_holder(port: u16) -> Option<(Option<u32>, String)> {
             return Some((Some(pid), comm));
         }
     }
-    Some((None, "процесс другого пользователя".into()))
+    Some((
+        None,
+        t!("процесс другого пользователя", "another user's process").into(),
+    ))
 }
 
 /// Bytes a process has read and written (`rchar`, `wchar` from `/proc/<pid>/io`).

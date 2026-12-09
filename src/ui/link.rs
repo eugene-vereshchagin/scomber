@@ -94,7 +94,7 @@ impl DaemonLink for RealLink {
         if self.client.is_none() {
             match crate::ipc::connect_or_spawn(&self.paths, &self.library, autostart) {
                 Ok(Some((c, _))) => self.client = Some(c),
-                Ok(None) => return Err("демон не запущен".into()),
+                Ok(None) => return Err(t!("демон не запущен", "the daemon is not running").into()),
                 Err(e) => return Err(format!("{e:#}")),
             }
         }
@@ -107,7 +107,10 @@ impl DaemonLink for RealLink {
             Ok(r) => Ok(r),
             Err(e) => {
                 self.client = None;
-                Err(format!("связь с демоном потеряна: {e:#}"))
+                Err(tf!(
+                    "связь с демоном потеряна: {e:#}",
+                    "lost the daemon connection: {e:#}"
+                ))
             }
         }
     }

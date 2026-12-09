@@ -84,17 +84,23 @@ impl Db {
                 .write(true)
                 .mode(0o600)
                 .open(path)
-                .with_context(|| format!("не удалось создать {}", path.display()))?;
+                .with_context(|| tf!("не удалось создать {}", "cannot create {}", path.display()))?;
         } else {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600)).ok();
         }
-        let conn = Connection::open(path).with_context(|| format!("не удалось открыть {}", path.display()))?;
+        let conn =
+            Connection::open(path).with_context(|| tf!("не удалось открыть {}", "cannot open {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let mut db = Self { conn };
-        db.migrate()
-            .with_context(|| format!("не удалось обновить схему {}", path.display()))?;
+        db.migrate().with_context(|| {
+            tf!(
+                "не удалось обновить схему {}",
+                "cannot upgrade the schema of {}",
+                path.display()
+            )
+        })?;
         Ok(db)
     }
 
@@ -110,10 +116,11 @@ impl Db {
     fn migrate(&mut self) -> anyhow::Result<()> {
         let version = self.schema_version()?;
         if version > MIGRATIONS.len() {
-            anyhow::bail!(
+            anyhow::bail!(tf!(
                 "база создана более новой версией Scomber (схема {version}, эта версия знает до {})",
+                "the database was made by a newer Scomber (schema {version}, this version knows up to {})",
                 MIGRATIONS.len()
-            );
+            ));
         }
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
             let tx = self.conn.transaction()?;
@@ -170,9 +177,15 @@ impl Db {
 
     pub fn foreign_close(&self, row: i64, ended_at: i64, read: u64, written: u64) -> anyhow::Result<()> {
         self.conn.execute(
-            "UPDATE sessions SET ended_at = ?1, exit_reason = 'процесс завершён', bytes_read = ?2, bytes_written = ?3
+            "UPDATE sessions SET ended_at = ?1, exit_reason = ?5, bytes_read = ?2, bytes_written = ?3
              WHERE id = ?4 AND ended_at IS NULL",
-            rusqlite::params![ended_at, read as i64, written as i64, row],
+            rusqlite::params![
+                ended_at,
+                read as i64,
+                written as i64,
+                row,
+                t!("процесс завершён", "process ended")
+            ],
         )?;
         Ok(())
     }
@@ -247,7 +260,7 @@ impl Db {
         for (id, pid) in rows {
             let alive = pid.is_some_and(|p| Path::new(&format!("/proc/{p}")).exists());
             if !alive {
-                self.session_close(id, now, "Scomber был прерван", false)?;
+                self.session_close(id, now, t!("Scomber был прерван", "Scomber was interrupted"), false)?;
                 n += 1;
             }
         }

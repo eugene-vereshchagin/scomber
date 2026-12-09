@@ -34,6 +34,7 @@ fn tunnel(bind: &str, dest: &str, comment: &str) -> Tunnel {
 
 #[test]
 fn edits_keep_user_formatting_and_comments() {
+    scomber::i18n::set(scomber::i18n::Lang::Ru);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("library.toml");
     fs::write(&path, HAND_WRITTEN).unwrap();
@@ -74,6 +75,7 @@ fn edits_keep_user_formatting_and_comments() {
 
 #[test]
 fn invalid_edit_is_rolled_back() {
+    scomber::i18n::set(scomber::i18n::Lang::Ru);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("library.toml");
     fs::write(&path, HAND_WRITTEN).unwrap();
@@ -88,6 +90,7 @@ fn invalid_edit_is_rolled_back() {
 
 #[test]
 fn save_refuses_to_clobber_outside_edits() {
+    scomber::i18n::set(scomber::i18n::Lang::Ru);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("library.toml");
     fs::write(&path, HAND_WRITTEN).unwrap();
@@ -108,6 +111,7 @@ fn save_refuses_to_clobber_outside_edits() {
 
 #[test]
 fn removing_last_tunnel_and_target() {
+    scomber::i18n::set(scomber::i18n::Lang::Ru);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("library.toml");
     fs::write(&path, HAND_WRITTEN).unwrap();
@@ -124,6 +128,7 @@ fn removing_last_tunnel_and_target() {
 
 #[test]
 fn new_library_starts_with_explanatory_header() {
+    scomber::i18n::set(scomber::i18n::Lang::Ru);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sub/library.toml");
     let mut lib = Library::load(&path).unwrap();
@@ -145,6 +150,7 @@ fn new_library_starts_with_explanatory_header() {
 
 #[test]
 fn update_and_replace_keep_inline_comments() {
+    scomber::i18n::set(scomber::i18n::Lang::Ru);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("library.toml");
     fs::write(&path, HAND_WRITTEN).unwrap();

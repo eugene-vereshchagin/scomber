@@ -4,6 +4,7 @@
 //! then the top window; on an empty desktop it asks whether to quit.
 //! Alt+X asks at once. Ctrl+C/Ctrl+V/Ctrl+X are the clipboard everywhere.
 
+use crate::i18n::Tx;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -63,12 +64,12 @@ pub enum Cmd {
 }
 
 struct MenuItem {
-    label: &'static str,
+    label: Tx,
     keys: &'static str,
     cmd: Option<Cmd>,
 }
 
-const fn item(label: &'static str, keys: &'static str, cmd: Cmd) -> MenuItem {
+const fn item(label: Tx, keys: &'static str, cmd: Cmd) -> MenuItem {
     MenuItem {
         label,
         keys,
@@ -76,72 +77,103 @@ const fn item(label: &'static str, keys: &'static str, cmd: Cmd) -> MenuItem {
     }
 }
 const SEP: MenuItem = MenuItem {
-    label: "",
+    label: tx!("", ""),
     keys: "",
     cmd: None,
 };
 
 struct Menu {
-    title: &'static str,
+    title: Tx,
     items: &'static [MenuItem],
 }
 
 static MENUS: &[Menu] = &[
     Menu {
-        title: "~Ф~айл",
+        title: tx!("~Ф~айл", "~F~ile"),
         items: &[
-            item("~П~еречитать библиотеку", "Ctrl+L", Cmd::ReloadLibrary),
-            item("~И~мпорт из Tynec…", "", Cmd::ImportHint),
+            item(
+                tx!("~П~еречитать библиотеку", "~R~eload library"),
+                "Ctrl+L",
+                Cmd::ReloadLibrary,
+            ),
+            item(tx!("~И~мпорт из Tynec…", "~I~mport from Tynec…"), "", Cmd::ImportHint),
             SEP,
-            item("~Х~ранилище паролей…", "", Cmd::ShowVault),
-            item("~З~аблокировать хранилище", "", Cmd::LockVault),
+            item(tx!("~Х~ранилище паролей…", "Password ~v~ault…"), "", Cmd::ShowVault),
+            item(tx!("~З~аблокировать хранилище", "~L~ock vault"), "", Cmd::LockVault),
             SEP,
-            item("~В~ыход", "Alt+X", Cmd::Quit),
+            item(tx!("~В~ыход", "E~x~it"), "Alt+X", Cmd::Quit),
         ],
     },
     Menu {
-        title: "~Ц~ели",
+        title: tx!("~Ц~ели", "~T~argets"),
         items: &[
-            item("~Н~овая цель…", "F7", Cmd::NewTarget),
-            item("Новый ~т~уннель…", "Ins", Cmd::NewTunnel),
-            item("~И~зменить, комментарий…", "F4", Cmd::Edit),
-            item("~У~далить…", "Del", Cmd::Delete),
+            item(tx!("~Н~овая цель…", "~N~ew target…"), "F7", Cmd::NewTarget),
+            item(tx!("Новый ~т~уннель…", "New t~u~nnel…"), "Ins", Cmd::NewTunnel),
+            item(tx!("~И~зменить, комментарий…", "~E~dit, comment…"), "F4", Cmd::Edit),
+            item(tx!("~У~далить…", "~D~elete…"), "Del", Cmd::Delete),
             SEP,
-            item("~С~ессия в окне", "Enter", Cmd::OpenSession),
-            item("Сессия на ~в~есь терминал", "F8", Cmd::SessionFullTerminal),
-            item("Сессия в ~о~тдельном окне терминала", "Shift+F8", Cmd::SessionNewWindow),
+            item(
+                tx!("~С~ессия в окне", "~S~ession in a window"),
+                "Enter",
+                Cmd::OpenSession,
+            ),
+            item(
+                tx!("Сессия на ~в~есь терминал", "Session in the ~f~ull terminal"),
+                "F8",
+                Cmd::SessionFullTerminal,
+            ),
+            item(
+                tx!(
+                    "Сессия в ~о~тдельном окне терминала",
+                    "Session in a new terminal ~w~indow"
+                ),
+                "Shift+F8",
+                Cmd::SessionNewWindow,
+            ),
             SEP,
-            item("~К~опировать user@host", "Ctrl+C", Cmd::CopyAddress),
-            item("Копировать команду ~s~sh", "Alt+C", Cmd::CopySshCommand),
+            item(
+                tx!("~К~опировать user@host", "~C~opy user@host"),
+                "Ctrl+C",
+                Cmd::CopyAddress,
+            ),
+            item(
+                tx!("Копировать команду ~s~sh", "Copy the ss~h~ command"),
+                "Alt+C",
+                Cmd::CopySshCommand,
+            ),
         ],
     },
     Menu {
-        title: "~Т~уннели",
+        title: tx!("~Т~уннели", "T~u~nnels"),
         items: &[
-            item("~П~однять / остановить", "Space", Cmd::Toggle),
-            item("П~е~резапустить", "Ctrl+R", Cmd::Restart),
+            item(tx!("~П~однять / остановить", "~S~tart / stop"), "Space", Cmd::Toggle),
+            item(tx!("П~е~резапустить", "~R~estart"), "Ctrl+R", Cmd::Restart),
             SEP,
-            item("~О~становить демон и все туннели", "", Cmd::StopDaemon),
+            item(
+                tx!("~О~становить демон и все туннели", "Stop the ~d~aemon and all tunnels"),
+                "",
+                Cmd::StopDaemon,
+            ),
         ],
     },
     Menu {
-        title: "~О~кна",
+        title: tx!("~О~кна", "~W~indows"),
         items: &[
-            item("~Б~иблиотека", "Alt+1", Cmd::ShowLibrary),
-            item("~Ж~урнал", "Alt+2", Cmd::ShowLog),
-            item("С~о~единения", "Alt+3", Cmd::ShowConnections),
-            item("~Р~евизия", "Alt+4", Cmd::ShowAudit),
+            item(tx!("~Б~иблиотека", "~L~ibrary"), "Alt+1", Cmd::ShowLibrary),
+            item(tx!("~Ж~урнал", "~J~ournal"), "Alt+2", Cmd::ShowLog),
+            item(tx!("С~о~единения", "~C~onnections"), "Alt+3", Cmd::ShowConnections),
+            item(tx!("~Р~евизия", "~A~udit"), "Alt+4", Cmd::ShowAudit),
             SEP,
-            item("~С~ледующее", "F6", Cmd::NextWindow),
-            item("Разверну~т~ь", "F5", Cmd::Zoom),
-            item("~З~акрыть", "Esc", Cmd::CloseWindow),
+            item(tx!("~С~ледующее", "~N~ext"), "F6", Cmd::NextWindow),
+            item(tx!("Разверну~т~ь", "~Z~oom"), "F5", Cmd::Zoom),
+            item(tx!("~З~акрыть", "Cl~o~se"), "Esc", Cmd::CloseWindow),
         ],
     },
     Menu {
-        title: "~С~правка",
+        title: tx!("~С~правка", "~H~elp"),
         items: &[
-            item("~К~лавиши", "F1", Cmd::Help),
-            item("~О~ программе", "", Cmd::About),
+            item(tx!("~К~лавиши", "~K~eys"), "F1", Cmd::Help),
+            item(tx!("~О~ программе", "~A~bout"), "", Cmd::About),
         ],
     },
 ];
@@ -191,13 +223,13 @@ impl Window {
     }
     fn title(&self) -> &'static str {
         match self.kind {
-            WinKind::Library => "Библиотека",
-            WinKind::Log => "Журнал",
-            WinKind::Help => "Клавиши",
-            WinKind::Vault => "Хранилище паролей",
-            WinKind::Connections => "Соединения",
-            WinKind::Audit => "Ревизия",
-            WinKind::Session(_) => "Сессия",
+            WinKind::Library => t!("Библиотека", "Library"),
+            WinKind::Log => t!("Журнал", "Journal"),
+            WinKind::Help => t!("Клавиши", "Keys"),
+            WinKind::Vault => t!("Хранилище паролей", "Password vault"),
+            WinKind::Connections => t!("Соединения", "Connections"),
+            WinKind::Audit => t!("Ревизия", "Audit"),
+            WinKind::Session(_) => t!("Сессия", "Session"),
         }
     }
 }
@@ -227,7 +259,7 @@ enum Field {
     },
     Choice {
         label: &'static str,
-        options: &'static [&'static str],
+        options: &'static [Tx],
         idx: usize,
     },
     Note(String),
@@ -303,7 +335,15 @@ enum Dialog {
     },
 }
 
-const FORM_BUTTONS: [(&str, Choice); 2] = [("~O~K", Choice::Ok), ("Отмена", Choice::Cancel)];
+const TUNNEL_KINDS: &[Tx] = &[
+    tx!("L: порт здесь → там", "L: port here → there"),
+    tx!("R: порт там → здесь", "R: port there → here"),
+    tx!("D: SOCKS", "D: SOCKS"),
+];
+
+fn form_buttons() -> [(&'static str, Choice); 2] {
+    [("~O~K", Choice::Ok), (t!("Отмена", "Cancel"), Choice::Cancel)]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
@@ -432,8 +472,8 @@ impl App {
         app.open_window(WinKind::Log);
         app.open_window(WinKind::Library);
         if let Some(e) = err {
-            app.say(format!("ОШИБКА: {e}"));
-            app.alert("Библиотека не загружена", &e.to_string());
+            app.say(tf!("ОШИБКА: {e}", "ERROR: {e}"));
+            app.alert(t!("Библиотека не загружена", "Library not loaded"), &e.to_string());
         }
         app
     }
@@ -573,7 +613,11 @@ impl App {
                     self.tunnels.insert(t.id.clone(), t);
                 }
                 Update::Event(DEvent::Log { level, message, .. }) => {
-                    let prefix = if level == "error" { "ОШИБКА: " } else { "" };
+                    let prefix = if level == "error" {
+                        t!("ОШИБКА: ", "ERROR: ")
+                    } else {
+                        ""
+                    };
                     self.say(format!("{prefix}{message}"));
                 }
                 Update::Event(DEvent::Prompt(p)) => self.open_prompt(p),
@@ -606,7 +650,7 @@ impl App {
                 Update::Disconnected => {
                     self.tunnels.clear();
                     self.vault = VaultInfo::default();
-                    self.say("связь с демоном потеряна");
+                    self.say(t!("связь с демоном потеряна", "lost the daemon connection"));
                 }
             }
         }
@@ -616,11 +660,17 @@ impl App {
             match Library::load(&self.library_path) {
                 Ok(l) => {
                     self.library = l;
-                    self.say("library.toml изменён снаружи — перечитан");
+                    self.say(t!(
+                        "library.toml изменён снаружи — перечитан",
+                        "library.toml changed outside — reloaded"
+                    ));
                     self.notify_daemon();
                 }
                 Err(e) => {
-                    self.say(format!("ОШИБКА: library.toml изменён снаружи и содержит ошибки: {e}"));
+                    self.say(tf!(
+                        "ОШИБКА: library.toml изменён снаружи и содержит ошибки: {e}",
+                        "ERROR: library.toml changed outside and has errors: {e}"
+                    ));
                 }
             }
             self.clamp_selection();
@@ -646,8 +696,8 @@ impl App {
     fn notify_daemon(&mut self) {
         if self.link.connected() {
             match self.link.request(Request::Reload, false) {
-                Ok(Response::Error { message }) => self.say(format!("ОШИБКА демона: {message}")),
-                Err(e) => self.say(format!("ОШИБКА: {e}")),
+                Ok(Response::Error { message }) => self.say(tf!("ОШИБКА демона: {message}", "DAEMON ERROR: {message}")),
+                Err(e) => self.say(tf!("ОШИБКА: {e}", "ERROR: {e}")),
                 _ => {}
             }
         }
@@ -669,7 +719,10 @@ impl App {
                     self.library = l;
                     self.library_mtime = mtime(&self.library_path);
                 }
-                Err(format!("{e}. Файл перечитан, повторите действие."))
+                Err(tf!(
+                    "{e}. Файл перечитан, повторите действие.",
+                    "{e}. The file was reloaded, try again."
+                ))
             }
             Err(e) => Err(e.to_string()),
         }
@@ -685,14 +738,14 @@ impl App {
                     self.library = l;
                     self.library_mtime = mtime(&self.library_path);
                     self.clamp_selection();
-                    self.say("библиотека перечитана");
+                    self.say(t!("библиотека перечитана", "library reloaded"));
                     self.notify_daemon();
                 }
-                Err(e) => self.alert("Ошибка в библиотеке", &e.to_string()),
+                Err(e) => self.alert(t!("Ошибка в библиотеке", "Library error"), &e.to_string()),
             },
             Cmd::ImportHint => self.alert(
-                "Импорт из Tynec",
-                "Выполните в терминале:\n\n  scomber import-tynec --dry-run\n  scomber import-tynec\n\nScomber перечитает библиотеку сам.",
+                t!("Импорт из Tynec", "Import from Tynec"),
+                t!("Выполните в терминале:\n\n  scomber import-tynec --dry-run\n  scomber import-tynec\n\nScomber перечитает библиотеку сам.", "Run in a terminal:\n\n  scomber import-tynec --dry-run\n  scomber import-tynec\n\nScomber reloads the library by itself."),
             ),
             Cmd::NewTarget => self.open_form(FormKind::NewTarget),
             Cmd::NewTunnel => match self.selected_row() {
@@ -700,7 +753,7 @@ impl App {
                     let key = self.library.targets()[i].key.clone();
                     self.open_form(FormKind::NewTunnel(key));
                 }
-                None => self.say("сначала создайте цель (F7)"),
+                None => self.say(t!("сначала создайте цель (F7)", "create a target first (F7)")),
             },
             Cmd::Edit => match self.selected_row() {
                 Some(Row::Target(i)) => {
@@ -734,9 +787,9 @@ impl App {
                 }
             }
             Cmd::StopDaemon => self.dialogs.push(Dialog::Ask {
-                title: "Остановить демон".into(),
-                text: "Все туннели будут закрыты. Остановить демон?".into(),
-                buttons: vec![("~О~становить", Choice::StopDaemon), ("Отмена", Choice::Cancel)],
+                title: t!("Остановить демон", "Stop the daemon").into(),
+                text: t!("Все туннели будут закрыты. Остановить демон?", "All tunnels will be closed. Stop the daemon?").into(),
+                buttons: vec![(t!("~О~становить", "~S~top"), Choice::StopDaemon), (t!("Отмена", "Cancel"), Choice::Cancel)],
                 focus: 1,
                 target: None,
             }),
@@ -768,7 +821,7 @@ impl App {
                     && self.settings.scan_interval_secs > 0
                     && let Err(e) = self.link.request(Request::Status, true)
                 {
-                    self.say(format!("демон не запущен: {e}"));
+                    self.say(tf!("демон не запущен: {e}", "the daemon is not running: {e}"));
                 }
                 self.open_window(WinKind::Connections);
             }
@@ -790,9 +843,8 @@ impl App {
             }
             Cmd::SessionNewWindow => self.session_new_window(),
             Cmd::About => self.alert(
-                "О программе",
-                &format!(
-                    "Scomber {}\nМенеджер SSH-целей, туннелей и сессий.\n\nОснован на идеях Tynec (supporter-1161/tynec).",
+                t!("О программе", "About"),
+                &tf!("Scomber {}\nМенеджер SSH-целей, туннелей и сессий.\n\nОснован на идеях Tynec (supporter-1161/tynec).", "Scomber {}\nSSH targets, tunnels and sessions manager.\n\nBased on the ideas of Tynec (supporter-1161/tynec).",
                     env!("CARGO_PKG_VERSION")
                 ),
             ),
@@ -803,10 +855,10 @@ impl App {
         match self.link.request(req, autostart) {
             Ok(Response::Ok { message }) => self.say(message),
             Ok(Response::Error { message }) => {
-                self.say(format!("ОШИБКА: {message}"));
+                self.say(tf!("ОШИБКА: {message}", "ERROR: {message}"));
             }
             Ok(_) => {}
-            Err(e) => self.say(format!("ОШИБКА: {e}")),
+            Err(e) => self.say(tf!("ОШИБКА: {e}", "ERROR: {e}")),
         }
     }
 
@@ -843,7 +895,7 @@ impl App {
     /// Open a session window to the selected target.
     fn open_session(&mut self) {
         let Some(t) = self.selected_target() else {
-            return self.say("сначала создайте цель (F7)");
+            return self.say(t!("сначала создайте цель (F7)", "create a target first (F7)"));
         };
         let id = self.next_session;
         self.next_session += 1;
@@ -874,7 +926,7 @@ impl App {
             .unwrap_or_default();
         match Pty::spawn(&argv, &env, rows, cols, self.settings.session_scrollback) {
             Ok(pty) => {
-                self.say(format!("{}: сессия открыта", t.key));
+                self.say(tf!("{}: сессия открыта", "{}: session opened", t.key));
                 let mut s = Session::new(id, t.key.clone(), pty, log, self.db.as_ref());
                 s.token = token.map(|(tok, _)| tok);
                 self.sessions.push(s);
@@ -887,7 +939,7 @@ impl App {
                 });
                 self.captured = true;
             }
-            Err(e) => self.alert("Сессия не открылась", &format!("{e:#}")),
+            Err(e) => self.alert(t!("Сессия не открылась", "The session did not open"), &format!("{e:#}")),
         }
     }
 
@@ -898,10 +950,10 @@ impl App {
     /// The main loop ran an [`Exec`]: journal it.
     pub fn exec_finished(&mut self, target: &TargetKey, pid: Option<u32>, started: i64, result: Result<i32, String>) {
         let reason = match &result {
-            Ok(0) => "сессия завершена".to_string(),
-            Ok(255) => "ошибка ssh (код 255)".to_string(),
-            Ok(c) => format!("сессия завершена с кодом {c}"),
-            Err(e) => format!("не удалось запустить ssh: {e}"),
+            Ok(0) => t!("сессия завершена", "session ended").to_string(),
+            Ok(255) => t!("ошибка ssh (код 255)", "ssh error (code 255)").to_string(),
+            Ok(c) => tf!("сессия завершена с кодом {c}", "session ended with code {c}"),
+            Err(e) => tf!("не удалось запустить ssh: {e}", "cannot start ssh: {e}"),
         };
         if let Some(db) = &self.db
             && let Ok(row) = db.session_open(&target.to_string(), "shell", pid, started)
@@ -917,8 +969,8 @@ impl App {
         let argv = self.ssh_argv(&t, None);
         let Some(cmd) = crate::session::terminal_command(&self.settings, &argv) else {
             return self.alert(
-                "Нет эмулятора терминала",
-                "Не найден ни один эмулятор терминала.\nУкажите его в settings.toml, например:\n\n  terminal = [\"konsole\", \"-e\"]",
+                t!("Нет эмулятора терминала", "No terminal emulator"),
+                t!("Не найден ни один эмулятор терминала.\nУкажите его в settings.toml, например:\n\n  terminal = [\"konsole\", \"-e\"]", "No terminal emulator found.\nSet one in settings.toml, for example:\n\n  terminal = [\"konsole\", \"-e\"]"),
             );
         };
         let mut c = std::process::Command::new(&cmd[0]);
@@ -931,7 +983,12 @@ impl App {
         match c.spawn() {
             Ok(mut child) => {
                 let pid = child.id();
-                self.say(format!("{}: сессия в новом окне ({})", t.key, cmd[0]));
+                self.say(tf!(
+                    "{}: сессия в новом окне ({})",
+                    "{}: session in a new window ({})",
+                    t.key,
+                    cmd[0]
+                ));
                 let db_path = self.db.as_ref().and_then(|db| db.conn().path().map(PathBuf::from));
                 let key = t.key.to_string();
                 let started = crate::daemon::now();
@@ -942,8 +999,12 @@ impl App {
                         .as_ref()
                         .and_then(|db| db.session_open(&key, "shell", Some(pid), started).ok());
                     let reason = match child.wait() {
-                        Ok(st) if st.success() => "окно терминала закрыто".to_string(),
-                        Ok(st) => format!("окно терминала закрыто, код {}", st.code().unwrap_or(-1)),
+                        Ok(st) if st.success() => t!("окно терминала закрыто", "terminal window closed").to_string(),
+                        Ok(st) => tf!(
+                            "окно терминала закрыто, код {}",
+                            "terminal window closed, code {}",
+                            st.code().unwrap_or(-1)
+                        ),
                         Err(e) => e.to_string(),
                     };
                     if let (Some(db), Some(row)) = (db, row) {
@@ -951,7 +1012,10 @@ impl App {
                     }
                 });
             }
-            Err(e) => self.alert("Не удалось открыть терминал", &format!("{}: {e}", cmd.join(" "))),
+            Err(e) => self.alert(
+                t!("Не удалось открыть терминал", "Cannot open a terminal"),
+                &format!("{}: {e}", cmd.join(" ")),
+            ),
         }
     }
 
@@ -969,7 +1033,7 @@ impl App {
     fn close_session_window(&mut self, id: u32) {
         if let Some(i) = self.session_index(id) {
             let mut s = self.sessions.remove(i);
-            s.close(self.db.as_ref(), "окно закрыто");
+            s.close(self.db.as_ref(), t!("окно закрыто", "window closed"));
             if let Some(token) = s.token.take() {
                 let _ = self.link.request(Request::DropToken { token }, false);
             }
@@ -984,9 +1048,15 @@ impl App {
                 Some(si) if self.sessions[si].alive() => {
                     let key = self.sessions[si].target.clone();
                     self.dialogs.push(Dialog::Ask {
-                        title: "Закрыть сессию".into(),
-                        text: format!("Сессия {key} ещё работает.\nЗакрыть её?"),
-                        buttons: vec![("~З~акрыть", Choice::CloseSession(id)), ("Отмена", Choice::Cancel)],
+                        title: t!("Закрыть сессию", "Close the session").into(),
+                        text: tf!(
+                            "Сессия {key} ещё работает.\nЗакрыть её?",
+                            "Session {key} is still running.\nClose it?"
+                        ),
+                        buttons: vec![
+                            (t!("~З~акрыть", "Cl~o~se"), Choice::CloseSession(id)),
+                            (t!("Отмена", "Cancel"), Choice::Cancel),
+                        ],
                         focus: 1,
                         target: None,
                     });
@@ -1011,7 +1081,10 @@ impl App {
         };
         if release {
             self.captured = false;
-            self.say("сессия отпущена: Enter — вернуться, Esc — закрыть, F6 — другое окно");
+            self.say(t!(
+                "сессия отпущена: Enter — вернуться, Esc — закрыть, F6 — другое окно",
+                "session released: Enter returns, Esc closes, F6 another window"
+            ));
             return;
         }
         if k.code == KeyCode::Esc && self.settings.session_triple_esc {
@@ -1022,7 +1095,7 @@ impl App {
             if self.esc_times.len() >= 3 {
                 self.esc_times.clear();
                 self.captured = false;
-                self.say("сессия отпущена (Esc Esc Esc)");
+                self.say(t!("сессия отпущена (Esc Esc Esc)", "session released (Esc Esc Esc)"));
                 return;
             }
         }
@@ -1099,33 +1172,40 @@ impl App {
 
     fn copy(&mut self, text: &str) {
         match self.clipboard.set(text) {
-            Ok(()) => self.say(format!("скопировано: {text}")),
-            Err(e) => self.say(format!("ОШИБКА: {e}")),
+            Ok(()) => self.say(tf!("скопировано: {text}", "copied: {text}")),
+            Err(e) => self.say(tf!("ОШИБКА: {e}", "ERROR: {e}")),
         }
     }
 
     fn ask_quit(&mut self) {
         let running = self.tunnels.values().filter(|t| t.phase.is_active()).count();
         let live = self.sessions.iter().filter(|s| s.alive()).count();
-        let mut text = "Выйти из Scomber?".to_string();
+        let mut text = t!("Выйти из Scomber?", "Quit Scomber?").to_string();
         if live > 0 || running > 0 {
             text.push('\n');
         }
         if live > 0 {
-            text += &format!("\nОткрытые сессии ({live}) будут закрыты.");
-        }
-        if running > 0 {
-            text += &format!(
-                "\nРаботающие туннели ({running}) останутся в демоне.\nОстановить их можно отдельной кнопкой."
+            text += &tf!(
+                "\nОткрытые сессии ({live}) будут закрыты.",
+                "\nOpen sessions ({live}) will be closed."
             );
         }
-        let mut buttons = vec![("~В~ыйти", Choice::Quit)];
         if running > 0 {
-            buttons.push(("~О~становить всё и выйти", Choice::QuitAndStop));
+            text += &tf!(
+                "\nРаботающие туннели ({running}) останутся в демоне.\nОстановить их можно отдельной кнопкой.",
+                "\nRunning tunnels ({running}) stay in the daemon.\nA separate button stops them."
+            );
         }
-        buttons.push(("Отмена", Choice::Cancel));
+        let mut buttons = vec![(t!("~В~ыйти", "~Q~uit"), Choice::Quit)];
+        if running > 0 {
+            buttons.push((
+                t!("~О~становить всё и выйти", "~S~top all and quit"),
+                Choice::QuitAndStop,
+            ));
+        }
+        buttons.push((t!("Отмена", "Cancel"), Choice::Cancel));
         self.dialogs.push(Dialog::Ask {
-            title: "Выход".into(),
+            title: t!("Выход", "Quit").into(),
             text,
             buttons,
             focus: 0,
@@ -1141,26 +1221,45 @@ impl App {
                 let extra = if t.tunnels.is_empty() {
                     String::new()
                 } else {
-                    format!("\nВместе с ней — туннелей: {}.", t.tunnels.len())
+                    tf!(
+                        "\nВместе с ней — туннелей: {}.",
+                        "\nTogether with its {} tunnels.",
+                        t.tunnels.len()
+                    )
                 };
-                format!("Удалить цель {} из библиотеки?{extra}", t.key)
+                tf!(
+                    "Удалить цель {} из библиотеки?{extra}",
+                    "Delete target {} from the library?{extra}",
+                    t.key
+                )
             }
             Row::Tunnel(i, j) => {
                 let t = &self.library.targets()[i];
                 let tn = &t.tunnels[j];
                 let running = self.tunnel_status(&t.key, tn).is_some_and(|s| s.phase.is_active());
                 let note = if running {
-                    "\nТуннель сейчас работает — он продолжит работу до остановки."
+                    t!(
+                        "\nТуннель сейчас работает — он продолжит работу до остановки.",
+                        "\nThe tunnel is running now — it keeps running until stopped."
+                    )
                 } else {
                     ""
                 };
-                format!("Удалить туннель {} у {}?{note}", tn.route(), t.key)
+                tf!(
+                    "Удалить туннель {} у {}?{note}",
+                    "Delete tunnel {} of {}?{note}",
+                    tn.route(),
+                    t.key
+                )
             }
         };
         self.dialogs.push(Dialog::Ask {
-            title: "Удаление".into(),
+            title: t!("Удаление", "Delete").into(),
             text,
-            buttons: vec![("~У~далить", Choice::Delete), ("Отмена", Choice::Cancel)],
+            buttons: vec![
+                (t!("~У~далить", "~D~elete"), Choice::Delete),
+                (t!("Отмена", "Cancel"), Choice::Cancel),
+            ],
             focus: 1,
             target: Some(row),
         });
@@ -1170,34 +1269,34 @@ impl App {
         let (title, fields, focus) = match &kind {
             FormKind::Prompt(_) | FormKind::Master { .. } => return,
             FormKind::ChangeMaster => (
-                "Сменить мастер-пароль".to_string(),
+                t!("Сменить мастер-пароль", "Change the master password").to_string(),
                 vec![
                     Field::Input {
-                        label: "~Т~екущий мастер-пароль",
+                        label: t!("~Т~екущий мастер-пароль", "~C~urrent master password"),
                         ed: Editor::secret(),
                     },
                     Field::Input {
-                        label: "~Н~овый",
+                        label: t!("~Н~овый", "~N~ew"),
                         ed: Editor::secret(),
                     },
                     Field::Input {
-                        label: "~П~овторите новый",
+                        label: t!("~П~овторите новый", "~R~epeat the new one"),
                         ed: Editor::secret(),
                     },
                 ],
                 0,
             ),
             FormKind::NewTarget => (
-                "Новая цель".to_string(),
+                t!("Новая цель", "New target").to_string(),
                 target_fields(&Target::new(TargetKey::new("", "", 22)), true),
                 0,
             ),
             FormKind::EditTarget(key) => {
                 let Some(t) = self.library.target(key) else { return };
-                (format!("Цель {key}"), target_fields(t, false), 3)
+                (tf!("Цель {key}", "Target {key}"), target_fields(t, false), 3)
             }
             FormKind::NewTunnel(key) => (
-                format!("Новый туннель для {key}"),
+                tf!("Новый туннель для {key}", "New tunnel for {key}"),
                 tunnel_fields(
                     &Tunnel {
                         kind: TunnelKind::Local,
@@ -1223,7 +1322,11 @@ impl App {
                 else {
                     return;
                 };
-                (format!("Туннель {} у {key}", t.route()), tunnel_fields(t, false), 5)
+                (
+                    tf!("Туннель {} у {key}", "Tunnel {} of {key}", t.route()),
+                    tunnel_fields(t, false),
+                    5,
+                )
             }
         };
         self.dialogs.push(Dialog::Form {
@@ -1271,10 +1374,10 @@ impl App {
             FormKind::Master { create } => {
                 let master = secret(1);
                 if master.is_empty() {
-                    return set_error(self, "пустой мастер-пароль".into());
+                    return set_error(self, t!("пустой мастер-пароль", "empty master password").into());
                 }
                 if *create && *secret(2) != *master {
-                    return set_error(self, "пароли не совпадают".into());
+                    return set_error(self, t!("пароли не совпадают", "the passwords differ").into());
                 }
                 let req = if *create {
                     Request::VaultCreate {
@@ -1307,10 +1410,10 @@ impl App {
             FormKind::ChangeMaster => {
                 let (old, new, again) = (secret(0), secret(1), secret(2));
                 if new.is_empty() {
-                    return set_error(self, "пустой мастер-пароль".into());
+                    return set_error(self, t!("пустой мастер-пароль", "empty master password").into());
                 }
                 if *new != *again {
-                    return set_error(self, "новые пароли не совпадают".into());
+                    return set_error(self, t!("новые пароли не совпадают", "the new passwords differ").into());
                 }
                 match self.link.request(
                     Request::VaultChangeMaster {
@@ -1369,16 +1472,16 @@ impl App {
                     _ => unreachable!(),
                 }
                 let idx = self.library.targets().iter().position(|x| x.key == key);
-                Ok((format!("цель {key} сохранена"), idx.map(Row::Target)))
+                Ok((tf!("цель {key} сохранена", "target {key} saved"), idx.map(Row::Target)))
             })(),
             FormKind::NewTunnel(key) | FormKind::EditTunnel(key, _) => (|| {
                 let kind_ = [TunnelKind::Local, TunnelKind::Remote, TunnelKind::Socks][choice(0)];
                 let default_bind = (kind_ != TunnelKind::Remote).then_some("127.0.0.1");
-                let bind = Endpoint::parse(&text(1), default_bind).map_err(|e| format!("Откуда: {e}"))?;
+                let bind = Endpoint::parse(&text(1), default_bind).map_err(|e| tf!("Откуда: {e}", "From: {e}"))?;
                 let dest = if kind_ == TunnelKind::Socks {
                     None
                 } else {
-                    Some(Endpoint::parse(&text(2), None).map_err(|e| format!("Куда: {e}"))?)
+                    Some(Endpoint::parse(&text(2), None).map_err(|e| tf!("Куда: {e}", "To: {e}"))?)
                 };
                 let knock = match &kind {
                     FormKind::EditTunnel(k, b) => self
@@ -1413,7 +1516,7 @@ impl App {
                         .position(|x| x.bind == t.bind)
                         .map(|j| Row::Tunnel(i, j))
                 });
-                Ok((format!("туннель {} сохранён", t.route()), row))
+                Ok((tf!("туннель {} сохранён", "tunnel {} saved", t.route()), row))
             })(),
         };
         match result {
@@ -1476,18 +1579,18 @@ impl App {
                     Row::Target(i) => {
                         let key = self.library.targets()[i].key.clone();
                         self.edit_library(|l| l.remove_target(&key))
-                            .map(|_| format!("цель {key} удалена"))
+                            .map(|_| tf!("цель {key} удалена", "target {key} deleted"))
                     }
                     Row::Tunnel(i, j) => {
                         let t = &self.library.targets()[i];
                         let (key, bind, route) = (t.key.clone(), t.tunnels[j].bind.clone(), t.tunnels[j].route());
                         self.edit_library(|l| l.remove_tunnel(&key, &bind))
-                            .map(|_| format!("туннель {route} удалён"))
+                            .map(|_| tf!("туннель {route} удалён", "tunnel {route} deleted"))
                     }
                 };
                 match res {
                     Ok(m) => self.say(m),
-                    Err(e) => self.alert("Не удалось удалить", &e),
+                    Err(e) => self.alert(t!("Не удалось удалить", "Cannot delete"), &e),
                 }
                 self.clamp_selection();
             }
@@ -1503,19 +1606,21 @@ impl App {
         let id = p.id;
         match &p.prompt {
             Prompt::HostKey { .. } => {
-                let text = format!(
+                let text = tf!(
                     "{} ({}) подключается к серверу, ключа которого ещё нет в known_hosts.\n\n{}\n\n\
                      Сверьте отпечаток с тем, что показывает сервер (ssh-keygen -lf на нём).",
+                    "{} ({}) connects to a server whose key is not in known_hosts yet.\n\n{}\n\n\
+                     Compare the fingerprint with what the server shows (ssh-keygen -lf on it).",
                     p.target,
                     p.origin,
                     p.text.trim()
                 );
                 self.dialogs.push(Dialog::Ask {
-                    title: "Неизвестный ключ сервера".into(),
+                    title: t!("Неизвестный ключ сервера", "Unknown server key").into(),
                     text,
                     buttons: vec![
-                        ("~Д~оверять", Choice::PromptYes(id)),
-                        ("~О~тказать", Choice::PromptNo(id)),
+                        (t!("~Д~оверять", "~T~rust"), Choice::PromptYes(id)),
+                        (t!("~О~тказать", "~R~efuse"), Choice::PromptNo(id)),
                     ],
                     focus: 1,
                     target: None,
@@ -1523,16 +1628,37 @@ impl App {
             }
             prompt => {
                 let (title, label, secret, rememberable) = match prompt {
-                    Prompt::Password { .. } => (format!("Пароль для {}", p.target), "~П~ароль", true, true),
-                    Prompt::Passphrase { key } => (format!("Ключ {key}"), "~П~арольная фраза", true, true),
-                    _ => (format!("{} спрашивает", p.target), "~О~твет", false, false),
+                    Prompt::Password { .. } => (
+                        tf!("Пароль для {}", "Password for {}", p.target),
+                        t!("~П~ароль", "~P~assword"),
+                        true,
+                        true,
+                    ),
+                    Prompt::Passphrase { key } => (
+                        tf!("Ключ {key}", "Key {key}"),
+                        t!("~П~арольная фраза", "~P~assphrase"),
+                        true,
+                        true,
+                    ),
+                    _ => (
+                        tf!("{} спрашивает", "{} asks", p.target),
+                        t!("~О~твет", "~A~nswer"),
+                        false,
+                        false,
+                    ),
                 };
                 let mut fields = vec![Field::Note(format!("{} · {}", p.target, p.origin))];
                 for l in p.text.trim().lines() {
                     fields.push(Field::Note(l.to_string()));
                 }
                 if p.retry {
-                    fields.push(Field::Note("Сохранённый пароль не подошёл — введите верный.".into()));
+                    fields.push(Field::Note(
+                        t!(
+                            "Сохранённый пароль не подошёл — введите верный.",
+                            "The saved password was rejected — enter the right one."
+                        )
+                        .into(),
+                    ));
                 }
                 let focus = fields.len();
                 fields.push(Field::Input {
@@ -1541,15 +1667,21 @@ impl App {
                 });
                 if rememberable {
                     let state = match (p.vault.exists, p.vault.unlocked) {
-                        (false, _) => "будет создано, спросим мастер-пароль",
-                        (true, false) => "заблокировано, спросим мастер-пароль",
-                        (true, true) => "открыто",
+                        (false, _) => t!(
+                            "будет создано, спросим мастер-пароль",
+                            "will be created, a master password will be asked"
+                        ),
+                        (true, false) => t!(
+                            "заблокировано, спросим мастер-пароль",
+                            "locked, the master password will be asked"
+                        ),
+                        (true, true) => t!("открыто", "unlocked"),
                     };
                     fields.push(Field::Check {
-                        label: "Запомнить в хранилище Scomber",
+                        label: t!("Запомнить в хранилище Scomber", "Remember in the Scomber vault"),
                         on: !p.retry,
                     });
-                    fields.push(Field::Note(format!("  хранилище: {state}")));
+                    fields.push(Field::Note(tf!("  хранилище: {state}", "  vault: {state}")));
                 }
                 self.dialogs.push(Dialog::Form {
                     kind: FormKind::Prompt(Box::new(p)),
@@ -1566,9 +1698,9 @@ impl App {
     fn answer(&mut self, id: u64, value: Option<String>, remember: bool) {
         match self.link.request(Request::Answer { id, value, remember }, false) {
             Ok(Response::Ok { message }) => self.say(message),
-            Ok(Response::Error { message }) => self.say(format!("ОШИБКА: {message}")),
+            Ok(Response::Error { message }) => self.say(tf!("ОШИБКА: {message}", "ERROR: {message}")),
             Ok(_) => {}
-            Err(e) => self.say(format!("ОШИБКА: {e}")),
+            Err(e) => self.say(tf!("ОШИБКА: {e}", "ERROR: {e}")),
         }
     }
 
@@ -1604,30 +1736,38 @@ impl App {
     fn master_form(&mut self, create: bool) {
         let mut fields = vec![
             Field::Note(if create {
-                "Хранилище паролей ещё не создано. Придумайте мастер-пароль:".into()
+                t!(
+                    "Хранилище паролей ещё не создано. Придумайте мастер-пароль:",
+                    "There is no password vault yet. Choose a master password:"
+                )
+                .into()
             } else {
-                "Мастер-пароль хранилища Scomber:".into()
+                t!("Мастер-пароль хранилища Scomber:", "Scomber vault master password:").into()
             }),
             Field::Input {
-                label: "~М~астер-пароль",
+                label: t!("~М~астер-пароль", "~M~aster password"),
                 ed: Editor::secret(),
             },
         ];
         if create {
             fields.push(Field::Input {
-                label: "~П~овторите",
+                label: t!("~П~овторите", "~R~epeat"),
                 ed: Editor::secret(),
             });
             fields.push(Field::Note(
-                "Забытый мастер-пароль не восстановить: хранилище — файл age.".into(),
+                t!(
+                    "Забытый мастер-пароль не восстановить: хранилище — файл age.",
+                    "A forgotten master password cannot be recovered: the vault is an age file."
+                )
+                .into(),
             ));
         }
         self.dialogs.push(Dialog::Form {
             kind: FormKind::Master { create },
             title: if create {
-                "Новое хранилище".into()
+                t!("Новое хранилище", "New vault").into()
             } else {
-                "Хранилище".into()
+                t!("Хранилище", "Vault").into()
             },
             fields,
             focus: 1,
@@ -1637,7 +1777,7 @@ impl App {
 
     fn quit_now(&mut self) {
         for mut s in std::mem::take(&mut self.sessions) {
-            s.close(self.db.as_ref(), "Scomber закрыт");
+            s.close(self.db.as_ref(), t!("Scomber закрыт", "Scomber closed"));
         }
         self.quit = true;
     }
@@ -1741,7 +1881,10 @@ impl App {
                 if l == 'c' {
                     return self.run(Cmd::CopySshCommand);
                 }
-                if let Some(i) = MENUS.iter().position(|m| tv::hotkey(m.title).map(latin) == Some(l)) {
+                if let Some(i) = MENUS
+                    .iter()
+                    .position(|m| tv::hotkey(m.title.get()).map(latin) == Some(l))
+                {
                     self.menu = Some(MenuState { menu: i, item: 0 });
                 }
                 return;
@@ -1795,7 +1938,7 @@ impl App {
         for t in tunnels {
             rows.push(ConnRow {
                 target: t.target.clone(),
-                kind: format!("туннель {}", t.route),
+                kind: tf!("туннель {}", "tunnel {}", t.route),
                 auth: t
                     .auth
                     .as_ref()
@@ -1816,8 +1959,12 @@ impl App {
         for s in self.sessions.iter().filter(|s| s.alive()) {
             rows.push(ConnRow {
                 target: s.target.to_string(),
-                kind: "сессия в окне".into(),
-                auth: s.auth.as_ref().map(|a| a.describe()).unwrap_or_else(|| "вход…".into()),
+                kind: t!("сессия в окне", "session in a window").into(),
+                auth: s
+                    .auth
+                    .as_ref()
+                    .map(|a| a.describe())
+                    .unwrap_or_else(|| t!("вход…", "logging in…").into()),
                 since: s.started,
                 age: now - s.started,
                 traffic: None,
@@ -1832,7 +1979,7 @@ impl App {
         for f in foreign {
             rows.push(ConnRow {
                 target: f.target.clone(),
-                kind: format!("{} (вне Scomber)", f.kind.label()),
+                kind: tf!("{} (вне Scomber)", "{} (outside Scomber)", f.kind.label()),
                 auth: f.auth_guess.clone(),
                 since: f.started_at,
                 age: now - f.started_at,
@@ -1877,7 +2024,7 @@ impl App {
     fn add_to_library(&mut self, target: &str) {
         let Ok(key) = target.parse::<TargetKey>() else { return };
         if self.library.target(&key).is_some() {
-            return self.say(format!("{key} уже в библиотеке"));
+            return self.say(tf!("{key} уже в библиотеке", "{key} is already in the library"));
         }
         self.open_form(FormKind::NewTarget);
         if let Some(Dialog::Form { fields, focus, .. }) = self.dialogs.last_mut() {
@@ -2013,11 +2160,19 @@ impl App {
             KeyCode::Delete if self.vault.unlocked => {
                 let i = w.sel;
                 if let Some(e) = self.vault.entries.get(i) {
-                    let text = format!("Удалить из хранилища {} для {}?", e.kind.label(), e.name);
+                    let text = tf!(
+                        "Удалить из хранилища {} для {}?",
+                        "Delete {} for {} from the vault?",
+                        e.kind.label(),
+                        e.name
+                    );
                     self.dialogs.push(Dialog::Ask {
-                        title: "Удаление".into(),
+                        title: t!("Удаление", "Delete").into(),
                         text,
-                        buttons: vec![("~У~далить", Choice::VaultDelete(i)), ("Отмена", Choice::Cancel)],
+                        buttons: vec![
+                            (t!("~У~далить", "~D~elete"), Choice::VaultDelete(i)),
+                            (t!("Отмена", "Cancel"), Choice::Cancel),
+                        ],
                         focus: 1,
                         target: None,
                     });
@@ -2097,10 +2252,16 @@ impl App {
             KeyCode::Char(c) => {
                 let l = latin(c);
                 if k.modifiers.contains(KeyModifiers::ALT) {
-                    if let Some(i) = MENUS.iter().position(|mm| tv::hotkey(mm.title).map(latin) == Some(l)) {
+                    if let Some(i) = MENUS
+                        .iter()
+                        .position(|mm| tv::hotkey(mm.title.get()).map(latin) == Some(l))
+                    {
                         m = MenuState { menu: i, item: 0 };
                     }
-                } else if let Some(i) = items.iter().position(|it| tv::hotkey(it.label).map(latin) == Some(l)) {
+                } else if let Some(i) = items
+                    .iter()
+                    .position(|it| tv::hotkey(it.label.get()).map(latin) == Some(l))
+                {
                     self.menu = None;
                     if let Some(cmd) = items[i].cmd {
                         self.run(cmd);
@@ -2139,7 +2300,7 @@ impl App {
             },
             Dialog::Form { fields, focus, .. } => {
                 let nf = fields.len();
-                let total = nf + FORM_BUTTONS.len();
+                let total = nf + form_buttons().len();
                 let next = |f: usize, d: isize, fields: &Vec<Field>| -> usize {
                     let mut j = f as isize;
                     loop {
@@ -2170,7 +2331,7 @@ impl App {
                 } else if *focus >= nf {
                     let b = *focus - nf;
                     match k.code {
-                        KeyCode::Enter | KeyCode::Char(' ') => submit = Some(FORM_BUTTONS[b].1),
+                        KeyCode::Enter | KeyCode::Char(' ') => submit = Some(form_buttons()[b].1),
                         KeyCode::Left | KeyCode::Up => *focus = next(*focus, -1, fields),
                         KeyCode::Right | KeyCode::Down => *focus = next(*focus, 1, fields),
                         _ => {}
@@ -2427,7 +2588,7 @@ impl App {
                     let c = buttons[b].1;
                     self.choose(c);
                 }
-                Some(Dialog::Form { .. }) => self.choose(FORM_BUTTONS[b].1),
+                Some(Dialog::Form { .. }) => self.choose(form_buttons()[b].1),
                 None => {}
             },
             Hit::DlgField(f) => {
@@ -2504,7 +2665,7 @@ impl App {
             self.draw_window(buf, i, active);
         }
 
-        let titles: Vec<&str> = MENUS.iter().map(|m| m.title).collect();
+        let titles: Vec<&str> = MENUS.iter().map(|m| m.title.get()).collect();
         let spans = tv::menu_bar(buf, area, &titles, self.menu.map(|m| m.menu));
         for (i, (x0, x1)) in spans.iter().enumerate() {
             self.hits.push((Rect::new(*x0, area.y, x1 - x0, 1), Hit::MenuTitle(i)));
@@ -2512,44 +2673,61 @@ impl App {
 
         let (note, style) = self.daemon_note();
         let items: &[&str] = match (self.dialogs.last(), self.windows.last().map(|w| w.kind)) {
-            (Some(Dialog::Form { .. }), _) => &["~Tab~ Поле", "~F2~ Сохранить", "~Esc~ Отмена", "~Ctrl+C/V/X~ Буфер"],
-            (Some(_), _) => &["~Enter~ Выбрать", "~Esc~ Отмена"],
+            (Some(Dialog::Form { .. }), _) => &[
+                t!("~Tab~ Поле", "~Tab~ Field"),
+                t!("~F2~ Сохранить", "~F2~ Save"),
+                t!("~Esc~ Отмена", "~Esc~ Cancel"),
+                t!("~Ctrl+C/V/X~ Буфер", "~Ctrl+C/V/X~ Clipboard"),
+            ],
+            (Some(_), _) => &[
+                t!("~Enter~ Выбрать", "~Enter~ Choose"),
+                t!("~Esc~ Отмена", "~Esc~ Cancel"),
+            ],
             (None, Some(WinKind::Session(_))) if self.captured => &[
-                "~Ctrl+]~ Отпустить",
-                "~Ctrl+C~ Копировать / ^C",
-                "~Ctrl+V~ Вставить",
-                "~Shift+PgUp~ История",
+                t!("~Ctrl+]~ Отпустить", "~Ctrl+]~ Release"),
+                t!("~Ctrl+C~ Копировать / ^C", "~Ctrl+C~ Copy / ^C"),
+                t!("~Ctrl+V~ Вставить", "~Ctrl+V~ Paste"),
+                t!("~Shift+PgUp~ История", "~Shift+PgUp~ History"),
             ],
             (None, Some(WinKind::Connections)) => &[
-                "~Enter~ К сессии",
-                "~Ins~ В библиотеку",
-                "~Alt+3~ Соединения",
-                "~Esc~ Закрыть",
+                t!("~Enter~ К сессии", "~Enter~ To session"),
+                t!("~Ins~ В библиотеку", "~Ins~ To library"),
+                t!("~Alt+3~ Соединения", "~Alt+3~ Connections"),
+                t!("~Esc~ Закрыть", "~Esc~ Close"),
             ],
-            (None, Some(WinKind::Audit)) => &["~F3~ Неиспользуемые", "~Ins~ В библиотеку", "~Esc~ Закрыть"],
+            (None, Some(WinKind::Audit)) => &[
+                t!("~F3~ Неиспользуемые", "~F3~ Unused"),
+                t!("~Ins~ В библиотеку", "~Ins~ To library"),
+                t!("~Esc~ Закрыть", "~Esc~ Close"),
+            ],
             (None, Some(WinKind::Session(_))) => &[
-                "~Enter~ В сессию",
-                "~Esc~ Закрыть",
-                "~F6~ Окно",
-                "~F5~ Развернуть",
-                "~F10~ Меню",
+                t!("~Enter~ В сессию", "~Enter~ Into session"),
+                t!("~Esc~ Закрыть", "~Esc~ Close"),
+                t!("~F6~ Окно", "~F6~ Window"),
+                t!("~F5~ Развернуть", "~F5~ Zoom"),
+                t!("~F10~ Меню", "~F10~ Menu"),
             ],
             (None, Some(WinKind::Library)) => &[
-                "~F1~ Помощь",
-                "~Space~ Вкл/выкл",
-                "~F4~ Изменить",
-                "~F7~ Цель",
-                "~Enter~ Сессия",
-                "~Ins~ Туннель",
-                "~Del~ Удалить",
-                "~Esc~ Закрыть",
+                t!("~F1~ Помощь", "~F1~ Help"),
+                t!("~Space~ Вкл/выкл", "~Space~ On/off"),
+                t!("~F4~ Изменить", "~F4~ Edit"),
+                t!("~F7~ Цель", "~F7~ Target"),
+                t!("~Enter~ Сессия", "~Enter~ Session"),
+                t!("~Ins~ Туннель", "~Ins~ Tunnel"),
+                t!("~Del~ Удалить", "~Del~ Delete"),
+                t!("~Esc~ Закрыть", "~Esc~ Close"),
             ],
-            _ => &["~F1~ Помощь", "~F10~ Меню", "~Esc~ Закрыть", "~Alt+X~ Выход"],
+            _ => &[
+                t!("~F1~ Помощь", "~F1~ Help"),
+                t!("~F10~ Меню", "~F10~ Menu"),
+                t!("~Esc~ Закрыть", "~Esc~ Close"),
+                t!("~Alt+X~ Выход", "~Alt+X~ Quit"),
+            ],
         };
         let flash = self.flash.as_ref().map(|(m, _)| m.clone());
         match flash {
             Some(m) if self.dialogs.is_empty() => {
-                let st = if m.starts_with("ОШИБКА") {
+                let st = if m.starts_with(t!("ОШИБКА", "ERROR")) {
                     tv::pal::DLG_ERROR
                 } else {
                     tv::pal::STATUS
@@ -2573,7 +2751,10 @@ impl App {
 
     fn daemon_note(&self) -> (String, Style) {
         if !self.link.connected() {
-            return ("демон не запущен".into(), tv::pal::STATUS);
+            return (
+                t!("демон не запущен", "the daemon is not running").into(),
+                tv::pal::STATUS,
+            );
         }
         let up = self.tunnels.values().filter(|t| t.phase == Phase::Up).count();
         let bad = self
@@ -2582,9 +2763,12 @@ impl App {
             .filter(|t| matches!(t.phase, Phase::Failed | Phase::Backoff))
             .count();
         let s = if bad > 0 {
-            format!("туннелей: {up} работает, {bad} с ошибкой")
+            tf!(
+                "туннелей: {up} работает, {bad} с ошибкой",
+                "tunnels: {up} up, {bad} failing"
+            )
         } else {
-            format!("туннелей работает: {up}")
+            tf!("туннелей работает: {up}", "tunnels up: {up}")
         };
         (s, if bad > 0 { tv::pal::DLG_ERROR } else { tv::pal::STATUS })
     }
@@ -2600,7 +2784,7 @@ impl App {
             WinKind::Session(id) => self
                 .session_index(id)
                 .map(|si| self.sessions[si].title())
-                .unwrap_or_else(|| "Сессия".into()),
+                .unwrap_or_else(|| t!("Сессия", "Session").into()),
             _ => w.title().to_string(),
         };
         let inner = tv::frame(buf, r, &title, FrameKind::Window { active }, w.number(), true);
@@ -2628,7 +2812,14 @@ impl App {
                         f
                     )
                 };
-                let head = row_text("Цель", "Вид", "Вход", "Начало", "Длит.", "PID");
+                let head = row_text(
+                    t!("Цель", "Target"),
+                    t!("Вид", "Kind"),
+                    t!("Вход", "Login"),
+                    t!("Начало", "Started"),
+                    t!("Длит.", "Time"),
+                    "PID",
+                );
                 tv::text(
                     buf,
                     inner.x + 1,
@@ -2645,11 +2836,17 @@ impl App {
                         inner.x + 1,
                         inner.y + 2,
                         if !self.link.connected() {
-                            "Соединений нет. Соединения вне Scomber видит демон — он не запущен."
+                            t!(
+                                "Соединений нет. Соединения вне Scomber видит демон — он не запущен.",
+                                "No connections. The daemon sees connections outside Scomber — it is not running."
+                            )
                         } else if self.settings.scan_interval_secs == 0 {
-                            "Соединений нет. Поиск вне Scomber выключен (scan_interval_secs = 0)."
+                            t!(
+                                "Соединений нет. Поиск вне Scomber выключен (scan_interval_secs = 0).",
+                                "No connections. Looking outside Scomber is off (scan_interval_secs = 0)."
+                            )
                         } else {
-                            "Соединений нет."
+                            t!("Соединений нет.", "No connections.")
                         },
                         inner.width.saturating_sub(2),
                         pal::WIN_TEXT,
@@ -2681,7 +2878,14 @@ impl App {
                     tv::fill(buf, Rect::new(inner.x, y, inner.width, 1), "─", pal::WIN_FRAME_OFF);
                     let traffic = r
                         .traffic
-                        .map(|(rd, wr)| format!("прочитано {}, записано {}", fmt_bytes(rd), fmt_bytes(wr)))
+                        .map(|(rd, wr)| {
+                            tf!(
+                                "прочитано {}, записано {}",
+                                "read {}, written {}",
+                                fmt_bytes(rd),
+                                fmt_bytes(wr)
+                            )
+                        })
                         .unwrap_or_default();
                     tv::text(
                         buf,
@@ -2712,12 +2916,12 @@ impl App {
                     format!("{} {:<16} {:>5} {:>9} {} {:>6}", pad(a, wn), b, c, d, pad(e, wa), f)
                 };
                 let head = row_text(
-                    "Цель / туннель",
-                    "Последний раз",
-                    "Раз",
-                    "Время",
-                    "Последний вход",
-                    "Неудач",
+                    t!("Цель / туннель", "Target / tunnel"),
+                    t!("Последний раз", "Last used"),
+                    t!("Раз", "Times"),
+                    t!("Время", "Time"),
+                    t!("Последний вход", "Last login"),
+                    t!("Неудач", "Failed"),
                 );
                 tv::text(
                     buf,
@@ -2734,7 +2938,7 @@ impl App {
                     let y = inner.y + 1 + (k - start) as u16;
                     let (last, count, time, auth, fails) = match &r.stats {
                         None => (
-                            "никогда".to_string(),
+                            t!("никогда", "never").to_string(),
                             String::new(),
                             String::new(),
                             String::new(),
@@ -2766,10 +2970,14 @@ impl App {
                     tv::text(buf, inner.x + 1, y, &line, inner.width.saturating_sub(2), st);
                 }
                 let hint = if self.audit_unused_only {
-                    format!("Показаны цели без подключений {days}+ дней. F3 — все. Удалять — в Библиотеке.")
+                    tf!(
+                        "Показаны цели без подключений {days}+ дней. F3 — все. Удалять — в Библиотеке.",
+                        "Targets unused for {days}+ days. F3 shows all. Delete them in the Library."
+                    )
                 } else {
-                    format!(
-                        "Жёлтые — без подключений {days}+ дней. F3 — только они. «?» — не в библиотеке, Ins — добавить."
+                    tf!(
+                        "Жёлтые — без подключений {days}+ дней. F3 — только они. «?» — не в библиотеке, Ins — добавить.",
+                        "Yellow: unused for {days}+ days. F3 shows only them. \"?\" is not in the library, Ins adds it."
                     )
                 };
                 tv::text(
@@ -2784,30 +2992,54 @@ impl App {
             WinKind::Vault => {
                 let lines: Vec<(String, Style)> = if !self.link.connected() {
                     vec![(
-                        "Демон не запущен: хранилище открывает он. Поднимите любой туннель или сессию.".into(),
+                        t!(
+                            "Демон не запущен: хранилище открывает он. Поднимите любой туннель или сессию.",
+                            "The daemon is not running: it opens the vault. Start any tunnel or session."
+                        )
+                        .into(),
                         pal::WIN_TEXT,
                     )]
                 } else if !self.vault.exists {
                     vec![
-                        ("Хранилища ещё нет.".into(), pal::WIN_TEXT),
+                        (t!("Хранилища ещё нет.", "There is no vault yet.").into(), pal::WIN_TEXT),
                         (
-                            "Enter — создать. Или отметьте «Запомнить», когда ssh спросит пароль.".into(),
+                            t!(
+                                "Enter — создать. Или отметьте «Запомнить», когда ssh спросит пароль.",
+                                "Enter creates it. Or tick \"Remember\" when ssh asks for a password."
+                            )
+                            .into(),
                             pal::WIN_TEXT,
                         ),
                     ]
                 } else if !self.vault.unlocked {
                     vec![
-                        ("Хранилище заблокировано.".into(), pal::WIN_TEXT),
                         (
-                            "Enter — открыть мастер-паролем, F4 — сменить мастер-пароль.".into(),
+                            t!("Хранилище заблокировано.", "The vault is locked.").into(),
+                            pal::WIN_TEXT,
+                        ),
+                        (
+                            t!(
+                                "Enter — открыть мастер-паролем, F4 — сменить мастер-пароль.",
+                                "Enter unlocks it with the master password, F4 changes the master password."
+                            )
+                            .into(),
                             pal::WIN_TEXT,
                         ),
                     ]
                 } else if self.vault.entries.is_empty() {
-                    vec![("Хранилище открыто и пусто.".into(), pal::WIN_TEXT)]
+                    vec![(
+                        t!("Хранилище открыто и пусто.", "The vault is unlocked and empty.").into(),
+                        pal::WIN_TEXT,
+                    )]
                 } else {
                     let mut v = vec![(
-                        format!("{:<22} {:<36} {:<17} {}", "Что", "Для", "Добавлен", "Использован"),
+                        format!(
+                            "{:<22} {:<36} {:<17} {}",
+                            t!("Что", "What"),
+                            t!("Для", "For"),
+                            t!("Добавлен", "Added"),
+                            t!("Использован", "Used")
+                        ),
                         pal::WIN,
                     )];
                     for e in &self.vault.entries {
@@ -2841,7 +3073,10 @@ impl App {
                     );
                 }
                 let hint = if self.vault.unlocked {
-                    "Del — удалить запись, F4 — сменить мастер-пароль, Файл → Заблокировать"
+                    t!(
+                        "Del — удалить запись, F4 — сменить мастер-пароль, Файл → Заблокировать",
+                        "Del deletes an entry, F4 changes the master password, File → Lock vault"
+                    )
                 } else {
                     ""
                 };
@@ -2863,7 +3098,7 @@ impl App {
                     self.cursor = Some(c);
                 }
                 if s.scrolled() > 0 {
-                    let note = format!(" история: −{} ", s.scrolled());
+                    let note = tf!(" история: −{} ", " history: −{} ", s.scrolled());
                     tv::text(
                         buf,
                         inner.right().saturating_sub(tv::width(&note) as u16 + 1),
@@ -2887,7 +3122,7 @@ impl App {
                     w.scroll.min(self.log.len())
                 };
                 for (k, line) in self.log.iter().skip(start).take(h).enumerate() {
-                    let st = if line.contains("ОШИБКА") {
+                    let st = if line.contains(t!("ОШИБКА", "ERROR")) {
                         pal::BAD
                     } else {
                         pal::WIN_TEXT
@@ -2946,13 +3181,20 @@ impl App {
         let c3x = inner.x + 1 + c1 + c2 + 2;
         // header
         tv::fill(buf, Rect::new(inner.x, inner.y, inner.width, 1), " ", pal::WIN);
-        tv::text(buf, inner.x + 1, inner.y, "Цель / туннель", c1, pal::WIN);
-        tv::text(buf, inner.x + 2 + c1, inner.y, "Состояние", c2, pal::WIN);
+        tv::text(
+            buf,
+            inner.x + 1,
+            inner.y,
+            t!("Цель / туннель", "Target / tunnel"),
+            c1,
+            pal::WIN,
+        );
+        tv::text(buf, inner.x + 2 + c1, inner.y, t!("Состояние", "State"), c2, pal::WIN);
         tv::text(
             buf,
             c3x,
             inner.y,
-            "Комментарий",
+            t!("Комментарий", "Comment"),
             inner.right().saturating_sub(c3x),
             pal::WIN,
         );
@@ -2963,7 +3205,10 @@ impl App {
                 buf,
                 list.x + 2,
                 list.y + 1,
-                "Библиотека пуста. F7 — новая цель, или Файл → Импорт из Tynec.",
+                t!(
+                    "Библиотека пуста. F7 — новая цель, или Файл → Импорт из Tynec.",
+                    "The library is empty. F7 adds a target, or File → Import from Tynec."
+                ),
                 list.width.saturating_sub(3),
                 pal::LIST,
             );
@@ -2999,7 +3244,7 @@ impl App {
                     let state = if t.tunnels.is_empty() {
                         String::new()
                     } else {
-                        format!("туннелей {}/{}", up, t.tunnels.len())
+                        tf!("туннелей {}/{}", "tunnels {}/{}", up, t.tunnels.len())
                     };
                     (format!("▸ {}", t.key), state, base, t.summary().to_string())
                 }
@@ -3040,17 +3285,21 @@ impl App {
                 let t = &self.library.targets()[i];
                 let mut head = t.key.to_string();
                 if !t.identity.is_empty() {
-                    head += &format!("   ключ: {}", t.identity.join(", "));
+                    head += &tf!("   ключ: {}", "   key: {}", t.identity.join(", "));
                 }
                 if let Some(j) = &t.jump {
-                    head += &format!("   через: {j}");
+                    head += &tf!("   через: {j}", "   via: {j}");
                 }
                 if let Some((last, n)) = self
                     .db
                     .as_ref()
                     .and_then(|db| db.usage(&t.key.to_string()).ok().flatten())
                 {
-                    head += &format!("   использовалась {n} раз, последний {}", fmt_unix(last));
+                    head += &tf!(
+                        "   использовалась {n} раз, последний {}",
+                        "   used {n} times, last {}",
+                        fmt_unix(last)
+                    );
                 }
                 out.push((head, pal::WIN));
                 for l in t.comment.lines() {
@@ -3065,19 +3314,19 @@ impl App {
                     head += "  knock";
                 }
                 if tn.autostart {
-                    head += "  автозапуск";
+                    head += t!("  автозапуск", "  autostart");
                 }
                 out.push((head, pal::WIN));
                 if let Some(s) = self.tunnel_status(&t.key, tn) {
                     let mut l = s.phase.label().to_string();
                     if let Some(a) = &s.auth {
-                        l += &format!(", вход: {}", a.describe());
+                        l += &tf!(", вход: {}", ", login: {}", a.describe());
                     }
                     if let Some(p) = s.pid {
                         l += &format!(", PID {p}");
                     }
                     if s.phase == Phase::Up {
-                        l += &format!(", {} / {} байт", s.bytes_read, s.bytes_written);
+                        l += &tf!(", {} / {} байт", ", {} / {} bytes", s.bytes_read, s.bytes_written);
                     }
                     out.push((l, if s.phase == Phase::Up { pal::OK } else { pal::WIN_TEXT }));
                     if let Some(st) = &s.stale {
@@ -3097,7 +3346,7 @@ impl App {
 
     fn draw_menu(&mut self, buf: &mut ratatui::buffer::Buffer, m: MenuState, x: u16) {
         let items = MENUS[m.menu].items;
-        let lw = items.iter().map(|i| tv::hot_width(i.label)).max().unwrap_or(0) as u16;
+        let lw = items.iter().map(|i| tv::hot_width(i.label.get())).max().unwrap_or(0) as u16;
         let kw = items.iter().map(|i| tv::width(i.keys)).max().unwrap_or(0) as u16;
         let w = lw + kw + 6;
         let r = Rect::new(x, self.area.y + 1, w, items.len() as u16 + 2);
@@ -3132,7 +3381,7 @@ impl App {
                 (pal::MENU, pal::MENU_HOT)
             };
             tv::fill(buf, Rect::new(r.x + 1, y, w - 2, 1), " ", n);
-            tv::hot_text(buf, r.x + 2, y, it.label, lw, n, h);
+            tv::hot_text(buf, r.x + 2, y, it.label.get(), lw, n, h);
             tv::text(buf, r.right() - 2 - tv::width(it.keys) as u16, y, it.keys, kw, n);
             self.hits.push((Rect::new(r.x + 1, y, w - 2, 1), Hit::MenuItem(k)));
         }
@@ -3237,7 +3486,7 @@ impl App {
                                     buf,
                                     x,
                                     y,
-                                    &format!("{mark}{opt}   "),
+                                    &format!("{mark}{}   ", opt.get()),
                                     inner.right().saturating_sub(x),
                                     st,
                                 );
@@ -3255,10 +3504,10 @@ impl App {
                 if let Some(e) = &error {
                     tv::text(buf, inner.x + 2, y, &format!("! {e}"), fw, pal::DLG_ERROR);
                 }
-                let bw: u16 = FORM_BUTTONS.iter().map(|b| tv::hot_width(b.0) as u16 + 6).sum();
+                let bw: u16 = form_buttons().iter().map(|b| tv::hot_width(b.0) as u16 + 6).sum();
                 let mut x = inner.x + inner.width.saturating_sub(bw) / 2;
                 let by = inner.bottom().saturating_sub(2);
-                for (k, (label, _)) in FORM_BUTTONS.iter().enumerate() {
+                for (k, (label, _)) in form_buttons().iter().enumerate() {
                     let br = tv::button(buf, x, by, label, active && focus == fields.len() + k);
                     if active {
                         self.hits.push((br, Hit::DlgButton(k)));
@@ -3399,10 +3648,10 @@ fn fmt_clock(t: i64) -> String {
 
 fn fmt_bytes(n: u64) -> String {
     match n {
-        n if n >= 1 << 30 => format!("{:.1} ГБ", n as f64 / (1u64 << 30) as f64),
-        n if n >= 1 << 20 => format!("{:.1} МБ", n as f64 / (1u64 << 20) as f64),
-        n if n >= 1 << 10 => format!("{:.1} КБ", n as f64 / 1024.0),
-        n => format!("{n} Б"),
+        n if n >= 1 << 30 => tf!("{:.1} ГБ", "{:.1} GB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => tf!("{:.1} МБ", "{:.1} MB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => tf!("{:.1} КБ", "{:.1} KB", n as f64 / 1024.0),
+        n => tf!("{n} Б", "{n} B"),
     }
 }
 
@@ -3416,12 +3665,12 @@ fn short_auth(s: &str) -> String {
         rest.to_string()
     };
     match method {
-        "publickey" => format!("ключ {rest}").trim().to_string(),
-        "password" => "пароль".into(),
-        "keyboard-interactive" => "пароль (k-i)".into(),
+        "publickey" => tf!("ключ {rest}", "key {rest}").trim().to_string(),
+        "password" => t!("пароль", "password").into(),
+        "keyboard-interactive" => t!("пароль (k-i)", "password (k-i)").into(),
         "unknown" => {
             if rest.is_empty() {
-                "неизвестно".into()
+                t!("неизвестно", "unknown").into()
             } else {
                 rest
             }
@@ -3448,19 +3697,28 @@ fn target_fields(t: &Target, new: bool) -> Vec<Field> {
     let key = if new { String::new() } else { t.key.to_string() };
     vec![
         Field::Input {
-            label: "~Ц~ель — user@host или user@host:port",
+            label: t!(
+                "~Ц~ель — user@host или user@host:port",
+                "~T~arget — user@host or user@host:port"
+            ),
             ed: Editor::single(&key),
         },
         Field::Input {
-            label: "~К~лючи — пути через запятую (необязательно)",
+            label: t!(
+                "~К~лючи — пути через запятую (необязательно)",
+                "~K~eys — paths, comma separated (optional)"
+            ),
             ed: Editor::single(&t.identity.join(", ")),
         },
         Field::Input {
-            label: "~P~roxyJump (необязательно)",
+            label: t!("~P~roxyJump (необязательно)", "~P~roxyJump (optional)"),
             ed: Editor::single(t.jump.as_deref().unwrap_or("")),
         },
         Field::Area {
-            label: "К~о~мментарий — что это, зачем, для чего",
+            label: t!(
+                "К~о~мментарий — что это, зачем, для чего",
+                "~C~omment — what it is and what for"
+            ),
             ed: Editor::multi(t.comment.trim_end()),
             height: 6,
         },
@@ -3476,35 +3734,45 @@ fn tunnel_fields(t: &Tunnel, new: bool) -> Vec<Field> {
     let bind = if new { String::new() } else { t.bind.to_string() };
     let mut f = vec![
         Field::Choice {
-            label: "Вид",
-            options: &["L: порт здесь → там", "R: порт там → здесь", "D: SOCKS"],
+            label: t!("Вид", "Kind"),
+            options: TUNNEL_KINDS,
             idx: kind,
         },
         Field::Input {
-            label: "~О~ткуда (bind) — порт или адрес:порт",
+            label: t!(
+                "~О~ткуда (bind) — порт или адрес:порт",
+                "~F~rom (bind) — port or address:port"
+            ),
             ed: Editor::single(&bind),
         },
         Field::Input {
-            label: "~К~уда (dest) — host:port с точки зрения сервера (для L) / этой машины (для R)",
+            label: t!(
+                "~К~уда (dest) — host:port с точки зрения сервера (для L) / этой машины (для R)",
+                "~T~o (dest) — host:port as the server sees it (L) / as this machine sees it (R)"
+            ),
             ed: Editor::single(t.dest.as_ref().map(|d| d.to_string()).as_deref().unwrap_or("")),
         },
         Field::Check {
-            label: "Запускать вместе с демоном",
+            label: t!("Запускать вместе с демоном", "Start with the daemon"),
             on: t.autostart,
         },
         Field::Check {
-            label: "Переподключаться при обрыве",
+            label: t!("Переподключаться при обрыве", "Reconnect when dropped"),
             on: t.reconnect,
         },
         Field::Area {
-            label: "К~о~мментарий",
+            label: t!("К~о~мментарий", "~C~omment"),
             ed: Editor::multi(t.comment.trim_end()),
             height: 4,
         },
     ];
     if t.knock.is_some() {
         f.push(Field::Note(
-            "knock-последовательность сохраняется (правится в library.toml)".into(),
+            t!(
+                "knock-последовательность сохраняется (правится в library.toml)",
+                "the knock sequence is kept (edit it in library.toml)"
+            )
+            .into(),
         ));
     }
     f
@@ -3512,12 +3780,12 @@ fn tunnel_fields(t: &Tunnel, new: bool) -> Vec<Field> {
 
 fn state_text(s: Option<&TunnelStatus>, selected: bool, base: Style) -> (String, Style) {
     let Some(s) = s else {
-        return ("○ остановлен".into(), base);
+        return (t!("○ остановлен", "○ stopped").into(), base);
     };
     let now = crate::daemon::now();
     let (text, color) = match s.phase {
         Phase::Up => (
-            format!("● работает {}", fmt_age(now - s.since)),
+            tf!("● работает {}", "● up {}", fmt_age(now - s.since)),
             ratatui::style::Color::Green,
         ),
         Phase::Connecting | Phase::Knocking | Phase::Stopping => {
@@ -3525,10 +3793,13 @@ fn state_text(s: Option<&TunnelStatus>, selected: bool, base: Style) -> (String,
         }
         Phase::Backoff => {
             let wait = s.retry_at.map(|r| (r - now).max(0)).unwrap_or(0);
-            (format!("↻ повтор через {wait} с"), ratatui::style::Color::Yellow)
+            (
+                tf!("↻ повтор через {wait} с", "↻ retry in {wait} s"),
+                ratatui::style::Color::Yellow,
+            )
         }
-        Phase::Failed => ("✗ ошибка".into(), ratatui::style::Color::Red),
-        Phase::Stopped => ("○ остановлен".into(), ratatui::style::Color::Black),
+        Phase::Failed => (t!("✗ ошибка", "✗ failed").into(), ratatui::style::Color::Red),
+        Phase::Stopped => (t!("○ остановлен", "○ stopped").into(), ratatui::style::Color::Black),
     };
     let stale = if s.stale.is_some() { " !" } else { "" };
     let style = if selected { base } else { base.fg(color) };
@@ -3538,7 +3809,7 @@ fn state_text(s: Option<&TunnelStatus>, selected: bool, base: Style) -> (String,
 fn fmt_age(secs: i64) -> String {
     let s = secs.max(0);
     if s >= 86_400 {
-        format!("{}д{}ч", s / 86_400, s % 86_400 / 3600)
+        tf!("{}д{}ч", "{}d{}h", s / 86_400, s % 86_400 / 3600)
     } else {
         format!("{:02}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
     }
@@ -3569,7 +3840,8 @@ fn mtime(p: &std::path::Path) -> Option<SystemTime> {
 }
 
 pub fn help_text() -> &'static str {
-    "~Библиотека~
+    t!(
+        "~Библиотека~
   ↑ ↓ PgUp PgDn       выбор цели или туннеля
   Enter               на цели — сессия в окне, на туннеле — вкл/выкл
   F8, Shift+F8        сессия на весь терминал / в новом окне терминала
@@ -3611,7 +3883,7 @@ pub fn help_text() -> &'static str {
 ~Окна~
   F10, Alt+буква      меню (работает и в русской раскладке)
   F6                  следующее окно    F5  развернуть
-  Alt+1, Alt+2        библиотека, журнал
+  Alt+1 … Alt+4       библиотека, журнал, соединения, ревизия
   Esc                 закрыть окно; на пустом столе — выход
   Alt+X               выход
 
@@ -3625,5 +3897,64 @@ pub fn help_text() -> &'static str {
 
 Мышь: щелчок выбирает, двойной — вкл/выкл туннель,
 заголовок окна можно тянуть, [■] закрыть, [↑] развернуть.
-Shift + мышь — выделение средствами терминала."
+Shift + мышь — выделение средствами терминала.",
+        "~Library~
+  ↑ ↓ PgUp PgDn       choose a target or tunnel
+  Enter               on a target: session in a window; on a tunnel: on/off
+  F8, Shift+F8        session in the full terminal / in a new terminal window
+  Space               start / stop a tunnel
+  F4                  edit a target or tunnel, comment
+  F7                  new target        Ins   new tunnel
+  Del                 delete (asks first)
+  Ctrl+C, Ctrl+Ins    copy user@host
+  Alt+C               copy the ssh command
+  Ctrl+R              restart a tunnel
+
+~Session window~
+  Ctrl+]              release the keyboard (Ctrl+Esc where the terminal tells it apart)
+  Enter / Esc         after Ctrl+]: back into the session / close the window
+  Ctrl+C              copy the selection; with none, ^C to the server
+  Ctrl+V, Shift+Ins   paste           Shift+PgUp/PgDn  history
+  Mouse               selection; Shift+mouse when the program on the
+                      server uses the mouse itself (mc, vim)
+
+~Connections~ (Alt+3)
+  Your tunnels and sessions, and ssh/scp/sftp/rsync/sshfs started
+  outside Scomber (the daemon sees them every scan_interval_secs).
+  How someone else's connection logged in cannot be seen from
+  outside: a guess is shown.
+  Enter goes to the session window, Ins adds the address to the library.
+
+~Audit~ (Alt+4)
+  For every target and tunnel: last use, how many times, total time,
+  last login method, failures. Yellow: unused for audit_unused_days
+  days; F3 shows only those. Scomber deletes nothing by itself.
+  \"?\" marks addresses that are not in the library.
+
+~Passwords~
+  When no key works, ssh asks for a password in a window on top.
+  \"Remember\" puts the password or key passphrase in the vault (age,
+  master password); from then on ssh gets it by itself. A new server
+  key opens a window with its fingerprint: Trust / Refuse.
+  File → Password vault: Del deletes, F4 changes the master password
+
+~Windows~
+  F10, Alt+letter     menu (works in the Russian layout too)
+  F6                  next window       F5  zoom
+  Alt+1 … Alt+4       library, journal, connections, audit
+  Esc                 close the window; on an empty desk, quit
+  Alt+X               quit
+
+~Input fields~
+  Tab, Shift+Tab      next / previous field
+  Shift+arrows        select          Ctrl+A  select all
+  Ctrl+C / X / V      copy / cut / paste
+  Ctrl+Ins, Shift+Ins copy / paste
+  Middle button       paste the X11 selection
+  F2                  save              Esc  cancel
+
+Mouse: a click selects, a double click toggles a tunnel,
+drag a window by its title, [■] closes, [↑] zooms.
+Shift + mouse selects with the terminal's own means."
+    )
 }

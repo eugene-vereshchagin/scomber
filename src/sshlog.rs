@@ -30,13 +30,13 @@ impl AuthInfo {
             "publickey" => {
                 let ty = self.key_type.as_deref().map(|t| format!(" ({t})")).unwrap_or_default();
                 match (&self.key, self.from_agent) {
-                    (Some(k), true) => format!("ключ из agent: {k}{ty}"),
-                    (Some(k), false) => format!("ключ {}{ty}", home_short(k)),
-                    (None, _) => "ключ".into(),
+                    (Some(k), true) => tf!("ключ из agent: {k}{ty}", "agent key: {k}{ty}"),
+                    (Some(k), false) => tf!("ключ {}{ty}", "key {}{ty}", home_short(k)),
+                    (None, _) => t!("ключ", "key").into(),
                 }
             }
-            "password" => "пароль".into(),
-            "keyboard-interactive" => "пароль (keyboard-interactive)".into(),
+            "password" => t!("пароль", "password").into(),
+            "keyboard-interactive" => t!("пароль (keyboard-interactive)", "password (keyboard-interactive)").into(),
             other => other.to_string(),
         }
     }

@@ -14,7 +14,13 @@ pub fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
             .recursive(true)
             .mode(0o700)
             .create(dir)
-            .with_context(|| format!("не удалось создать каталог {}", dir.display()))?;
+            .with_context(|| {
+                tf!(
+                    "не удалось создать каталог {}",
+                    "cannot create directory {}",
+                    dir.display()
+                )
+            })?;
     }
     Ok(())
 }
@@ -33,11 +39,17 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
         .suffix(".tmp")
         .permissions(fs::Permissions::from_mode(0o600))
         .tempfile_in(dir)
-        .with_context(|| format!("не удалось создать временный файл в {}", dir.display()))?;
+        .with_context(|| {
+            tf!(
+                "не удалось создать временный файл в {}",
+                "cannot create a temporary file in {}",
+                dir.display()
+            )
+        })?;
     tmp.write_all(contents)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)
-        .with_context(|| format!("не удалось записать {}", path.display()))?;
+        .with_context(|| tf!("не удалось записать {}", "cannot write {}", path.display()))?;
     // Make the rename itself durable.
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
