@@ -25,6 +25,13 @@ pub struct Settings {
     /// Extra arguments for every ssh Scomber starts, placed before the forward,
     /// e.g. `["-F", "/path/to/other_config"]`.
     pub ssh_extra_args: Vec<String>,
+    /// Command that opens a new terminal window, the ssh command line is appended,
+    /// e.g. `["konsole", "-e"]`. Empty: `$TERMINAL`, then the usual emulators.
+    pub terminal: Vec<String>,
+    /// Lines a session window keeps for scrolling back.
+    pub session_scrollback: usize,
+    /// Three Esc presses within half a second release a session window (besides Ctrl+]).
+    pub session_triple_esc: bool,
 }
 
 impl Default for Settings {
@@ -39,6 +46,9 @@ impl Default for Settings {
             reconnect_reset_after_secs: 60,
             stats_interval_secs: 5,
             ssh_extra_args: Vec::new(),
+            terminal: Vec::new(),
+            session_scrollback: 5000,
+            session_triple_esc: false,
         }
     }
 }

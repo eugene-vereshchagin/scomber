@@ -471,3 +471,121 @@ fn broken_library_is_shown_and_never_overwritten() {
     app.on_event(Event::Key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)));
     assert_eq!(fs::read_to_string(&path).unwrap(), "[[target]]\nuser = \"a\"\n");
 }
+
+// ---- sessions (phase 3a) ----
+
+impl T {
+    /// Sessions run this script instead of ssh: it shows its arguments and echoes input.
+    fn with_fake_ssh(mut self) -> Self {
+        let script = self._dir.path().join("ssh");
+        fs::write(&script, "#!/bin/sh\necho \"ARGS $*\"\necho READY\nexec cat\n").unwrap();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut fs::metadata(&script).unwrap().permissions(), 0o755);
+        fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        self.app.settings.ssh_program = script.to_string_lossy().into_owned();
+        self
+    }
+
+    fn wait_screen(&mut self, what: &str) -> String {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let s = self.draw();
+            if s.contains(what) {
+                return s;
+            }
+            assert!(std::time::Instant::now() < end, "{what:?} never appeared:\n{s}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) -> &mut Self {
+        self.app.on_event(Event::Mouse(MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        self.draw();
+        self
+    }
+}
+
+#[test]
+fn enter_on_target_opens_session_window_with_keys_to_remote() {
+    let mut t = T::new().with_fake_ssh();
+    t.key(KeyCode::Enter);
+    let s = t.wait_screen("READY");
+    assert!(s.contains("ARGS -- root@lab"), "{s}");
+    assert!(
+        s.contains(" root@lab ") && s.contains("Ctrl+] Отпустить"),
+        "title and status line: {s}"
+    );
+    // Esc and F-keys belong to the remote side now.
+    t.typed("привет").key(KeyCode::Esc).key(KeyCode::Enter);
+    t.wait_screen("привет");
+    assert!(t.app.top_dialog_title().is_none(), "Esc went to the remote side");
+}
+
+#[test]
+fn ctrl_bracket_releases_session_then_esc_asks_before_closing() {
+    let mut t = T::new().with_fake_ssh();
+    t.key(KeyCode::Enter);
+    t.wait_screen("READY");
+    // Konsole sends Ctrl+] as Ctrl+5.
+    t.mods(KeyCode::Char('5'), KeyModifiers::CONTROL);
+    assert!(t.draw().contains("Enter В сессию"), "released");
+    t.key(KeyCode::Enter); // back in
+    t.mods(KeyCode::Char(']'), KeyModifiers::CONTROL).key(KeyCode::Esc);
+    assert_eq!(t.app.top_dialog_title().as_deref(), Some("Закрыть сессию"));
+    t.typed("з");
+    let s = t.draw();
+    assert!(!s.contains("READY"), "{s}");
+    assert_eq!(t.app.window_count(), 2, "library and log remain");
+}
+
+#[test]
+fn ctrl_c_copies_selection_otherwise_interrupts() {
+    let mut t = T::new().with_fake_ssh();
+    t.key(KeyCode::Enter);
+    t.wait_screen("READY");
+    let (x, y) = t.find("READY");
+    t.mouse(MouseEventKind::Down(MouseButton::Left), x, y)
+        .mouse(MouseEventKind::Drag(MouseButton::Left), x + 4, y)
+        .mouse(MouseEventKind::Up(MouseButton::Left), x + 4, y);
+    t.mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(t.shared.borrow().clipboard.as_deref(), Some("READY"));
+    // Nothing selected now: ^C goes to the remote and ends `cat`.
+    t.mods(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let s = t.wait_screen("[Scomber]");
+    assert!(s.contains("[завершена]"), "{s}");
+    // An ended session closes with Esc, no question.
+    t.key(KeyCode::Esc);
+    assert!(t.app.top_dialog_title().is_none());
+    assert_eq!(t.app.window_count(), 2);
+}
+
+#[test]
+fn paste_goes_to_session_and_quit_counts_sessions() {
+    let mut t = T::new().with_fake_ssh();
+    t.key(KeyCode::Enter);
+    t.wait_screen("READY");
+    t.shared.borrow_mut().clipboard = Some("из буфера".into());
+    t.mods(KeyCode::Char('v'), KeyModifiers::CONTROL);
+    t.app.on_event(Event::Paste("вставка терминала".into()));
+    t.key(KeyCode::Enter);
+    t.wait_screen("из буферавставка терминала");
+    t.mods(KeyCode::Char(']'), KeyModifiers::CONTROL)
+        .mods(KeyCode::Char('x'), KeyModifiers::ALT);
+    let s = t.draw();
+    assert!(s.contains("Открытые сессии (1) будут закрыты."), "{s}");
+    t.key(KeyCode::Enter);
+    assert!(t.app.quit);
+}
+
+#[test]
+fn f8_hands_ssh_to_the_whole_terminal() {
+    let mut t = T::new();
+    t.key(KeyCode::F(8));
+    let ex = t.app.take_exec().expect("exec requested");
+    assert_eq!(ex.argv[1..], ["--", "root@lab"]);
+    assert_eq!(ex.target.to_string(), "root@lab");
+}

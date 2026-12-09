@@ -115,6 +115,50 @@ impl Db {
         &self.conn
     }
 
+    /// Journal a session Scomber started itself (`kind`: shell, tunnel, …). Returns the row id.
+    pub fn session_open(&self, target: &str, kind: &str, pid: Option<u32>, started_at: i64) -> anyhow::Result<i64> {
+        self.conn.execute(
+            "INSERT INTO sessions(target, kind, origin, pid, started_at) VALUES (?1, ?2, 'own', ?3, ?4)",
+            rusqlite::params![target, kind, pid, started_at],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn session_auth(&self, row: i64, auth: &crate::sshlog::AuthInfo) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET auth_method = ?1, auth_key = ?2, auth_key_fp = ?3 WHERE id = ?4",
+            rusqlite::params![auth.method, auth.key, auth.fingerprint, row],
+        )?;
+        Ok(())
+    }
+
+    pub fn session_close(&self, row: i64, ended_at: i64, reason: &str) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET ended_at = ?1, exit_reason = ?2 WHERE id = ?3 AND ended_at IS NULL",
+            rusqlite::params![ended_at, reason, row],
+        )?;
+        Ok(())
+    }
+
+    /// Close journal rows of non-tunnel sessions whose process is gone (a crashed TUI).
+    pub fn close_orphan_sessions(&self, now: i64) -> anyhow::Result<usize> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, pid FROM sessions WHERE ended_at IS NULL AND origin = 'own' AND kind <> 'tunnel'")?;
+        let rows: Vec<(i64, Option<i64>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut n = 0;
+        for (id, pid) in rows {
+            let alive = pid.is_some_and(|p| Path::new(&format!("/proc/{p}")).exists());
+            if !alive {
+                self.session_close(id, now, "Scomber был прерван")?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     /// When the target was last used and how many sessions it had.
     pub fn usage(&self, target: &str) -> anyhow::Result<Option<(i64, i64)>> {
         Ok(self

@@ -243,9 +243,20 @@ pub fn status_line(buf: &mut Buffer, r: Rect, items: &[&str], note: &str, note_s
             pal::STATUS_HOT,
         ) + 2;
     }
+    // The note goes to the right; a long one is cut to the space the hints leave.
     let nw = width(note) as u16;
-    if nw + 1 < line.width && line.right() - nw - 1 > x {
+    let room = line.right().saturating_sub(x + 1);
+    if nw <= room {
         text(buf, line.right() - nw - 1, line.y, note, nw, note_style);
+    } else if room > 3 {
+        let cut: String = note
+            .chars()
+            .scan(0usize, |w, c| {
+                *w += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                (*w < room as usize).then_some(c)
+            })
+            .collect();
+        text(buf, x, line.y, &format!("{cut}…"), room, note_style);
     }
 }
 

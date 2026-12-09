@@ -19,11 +19,14 @@ use super::clipboard::Clipboard;
 use super::editor::{Editor, Move};
 use super::keys::latin;
 use super::link::{DaemonLink, Update};
+use super::pty::Pty;
+use super::sessions::Session;
 use super::tv::{self, FrameKind, pal};
 use crate::db::Db;
 use crate::ipc::{Event as DEvent, Request, Response, TunnelStatus};
 use crate::library::{Library, LibraryError};
 use crate::model::{Endpoint, Target, TargetKey, Tunnel, TunnelKind};
+use crate::settings::Settings;
 use crate::tunnel::{Phase, TunnelId};
 
 // ---- commands & menus -------------------------------------------------------
@@ -49,6 +52,9 @@ pub enum Cmd {
     CloseWindow,
     Help,
     About,
+    OpenSession,
+    SessionFullTerminal,
+    SessionNewWindow,
 }
 
 struct MenuItem {
@@ -93,8 +99,12 @@ static MENUS: &[Menu] = &[
             item("~И~зменить, комментарий…", "F4", Cmd::Edit),
             item("~У~далить…", "Del", Cmd::Delete),
             SEP,
+            item("~С~ессия в окне", "Enter", Cmd::OpenSession),
+            item("Сессия на ~в~есь терминал", "F8", Cmd::SessionFullTerminal),
+            item("Сессия в ~о~тдельном окне терминала", "Shift+F8", Cmd::SessionNewWindow),
+            SEP,
             item("~К~опировать user@host", "Ctrl+C", Cmd::CopyAddress),
-            item("Копировать ~к~оманду ssh", "Alt+C", Cmd::CopySshCommand),
+            item("Копировать команду ~s~sh", "Alt+C", Cmd::CopySshCommand),
         ],
     },
     Menu {
@@ -139,6 +149,8 @@ pub enum WinKind {
     Library,
     Log,
     Help,
+    /// An interactive session, by `Session::id`.
+    Session(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +170,7 @@ impl Window {
             WinKind::Library => 1,
             WinKind::Log => 2,
             WinKind::Help => 3,
+            WinKind::Session(id) => (3 + id).min(9) as u8,
         }
     }
     fn title(&self) -> &'static str {
@@ -165,6 +178,7 @@ impl Window {
             WinKind::Library => "Библиотека",
             WinKind::Log => "Журнал",
             WinKind::Help => "Клавиши",
+            WinKind::Session(_) => "Сессия",
         }
     }
 }
@@ -235,6 +249,7 @@ enum Choice {
     Delete,
     Cancel,
     Ok,
+    CloseSession(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +283,8 @@ enum Hit {
     WinTitle(usize),
     WinBody(usize),
     ListRow(usize, usize),
+    /// The screen of a session window (window index).
+    SessionScreen(usize),
     DlgField(usize),
     DlgButton(usize),
     DlgOutside,
@@ -296,6 +313,28 @@ pub struct App {
     last_click: Option<(Instant, u16, u16)>,
     /// Where the terminal cursor goes (focused editor).
     cursor: Option<Position>,
+    pub settings: Settings,
+    /// Where session logs go (`-E`); `None` keeps ssh's messages on the terminal.
+    pub log_dir: Option<PathBuf>,
+    sessions: Vec<Session>,
+    next_session: u32,
+    /// Keys go to the session in the top window. Ctrl+] releases it.
+    captured: bool,
+    esc_times: Vec<Instant>,
+    /// A session to run in the whole terminal; the main loop takes it.
+    exec: Option<Exec>,
+    /// The screen needs redrawing (session output).
+    pub dirty: bool,
+    /// Where the top session's screen was drawn.
+    session_rect: Option<Rect>,
+    /// A mouse press went to the remote program; its drag and release follow.
+    mouse_to_remote: bool,
+}
+
+/// An ssh to run with the real terminal, Scomber suspended meanwhile.
+pub struct Exec {
+    pub argv: Vec<String>,
+    pub target: TargetKey,
 }
 
 impl App {
@@ -331,6 +370,16 @@ impl App {
             drag: None,
             last_click: None,
             cursor: None,
+            settings: Settings::default(),
+            log_dir: None,
+            sessions: Vec::new(),
+            next_session: 1,
+            captured: false,
+            esc_times: Vec::new(),
+            exec: None,
+            dirty: true,
+            session_rect: None,
+            mouse_to_remote: false,
         };
         app.open_window(WinKind::Log);
         app.open_window(WinKind::Library);
@@ -434,6 +483,12 @@ impl App {
             WinKind::Library => d,
             WinKind::Log => Rect::new(d.x, d.bottom().saturating_sub(log_h), d.width, log_h),
             WinKind::Help => tv::centered(d, 64, 26),
+            WinKind::Session(_) => Rect::new(
+                d.x,
+                d.y,
+                d.width,
+                d.height.saturating_sub(if log_open { log_h } else { 0 }),
+            ),
         }
     }
 
@@ -441,7 +496,18 @@ impl App {
 
     /// Called on every loop turn: daemon events, outside edits of library.toml.
     pub fn tick(&mut self) {
+        let mut said = Vec::new();
+        for s in &mut self.sessions {
+            said.extend(s.poll(self.db.as_ref()));
+            if s.pty.take_dirty() {
+                self.dirty = true;
+            }
+        }
+        for m in said {
+            self.say(m);
+        }
         for u in self.link.poll() {
+            self.dirty = true;
             match u {
                 Update::Snapshot(s) => {
                     self.tunnels = s.tunnels.into_iter().map(|t| (t.id.clone(), t)).collect();
@@ -597,6 +663,8 @@ impl App {
                     let w = self.windows.remove(0);
                     self.windows.push(w);
                 }
+                // A session reached with F6 waits for Enter, so F6 can go on cycling.
+                self.captured = false;
             }
             Cmd::Zoom => {
                 if let Some(w) = self.windows.last_mut() {
@@ -604,9 +672,18 @@ impl App {
                 }
             }
             Cmd::CloseWindow => {
-                self.windows.pop();
+                if !self.windows.is_empty() {
+                    self.request_close_window(self.windows.len() - 1);
+                }
             }
             Cmd::Help => self.open_window(WinKind::Help),
+            Cmd::OpenSession => self.open_session(),
+            Cmd::SessionFullTerminal => {
+                if let Some(t) = self.selected_target() {
+                    self.exec = Some(Exec { argv: self.ssh_argv(&t, None), target: t.key.clone() });
+                }
+            }
+            Cmd::SessionNewWindow => self.session_new_window(),
             Cmd::About => self.alert(
                 "О программе",
                 &format!(
@@ -641,10 +718,228 @@ impl App {
                     self.daemon(Request::Up { selector: id.0 }, true);
                 }
             }
-            Some(Row::Target(_)) => {
-                self.say("сессии к цели появятся на этапе 3a; Space на туннеле — поднять/остановить")
-            }
+            Some(Row::Target(_)) => self.run(Cmd::OpenSession),
             None => {}
+        }
+    }
+
+    fn selected_target(&self) -> Option<Target> {
+        match self.selected_row()? {
+            Row::Target(i) | Row::Tunnel(i, _) => Some(self.library.targets()[i].clone()),
+        }
+    }
+
+    fn ssh_argv(&self, t: &Target, log: Option<&std::path::Path>) -> Vec<String> {
+        let mut argv = vec![self.settings.ssh_program.clone()];
+        argv.extend(crate::session::ssh_args(t, &self.settings, log));
+        argv
+    }
+
+    /// Open a session window to the selected target.
+    fn open_session(&mut self) {
+        let Some(t) = self.selected_target() else {
+            return self.say("сначала создайте цель (F7)");
+        };
+        let id = self.next_session;
+        self.next_session += 1;
+        let log = self.log_dir.as_ref().map(|d| {
+            let _ = crate::fsutil::ensure_private_dir(d);
+            d.join(format!("session-{}-{id}.log", std::process::id()))
+        });
+        let argv = self.ssh_argv(&t, log.as_deref());
+        // Size of the window's inside; corrected on the first draw.
+        let d = self.desktop();
+        let (rows, cols) = (d.height.saturating_sub(2).max(1), d.width.saturating_sub(2).max(1));
+        match Pty::spawn(&argv, rows, cols, self.settings.session_scrollback) {
+            Ok(pty) => {
+                self.say(format!("{}: сессия открыта", t.key));
+                self.sessions
+                    .push(Session::new(id, t.key.clone(), pty, log, self.db.as_ref()));
+                self.windows.push(Window {
+                    kind: WinKind::Session(id),
+                    rect: None,
+                    zoomed: false,
+                    sel: 0,
+                    scroll: 0,
+                });
+                self.captured = true;
+            }
+            Err(e) => self.alert("Сессия не открылась", &format!("{e:#}")),
+        }
+    }
+
+    pub fn take_exec(&mut self) -> Option<Exec> {
+        self.exec.take()
+    }
+
+    /// The main loop ran an [`Exec`]: journal it.
+    pub fn exec_finished(&mut self, target: &TargetKey, pid: Option<u32>, started: i64, result: Result<i32, String>) {
+        let reason = match &result {
+            Ok(0) => "сессия завершена".to_string(),
+            Ok(255) => "ошибка ssh (код 255)".to_string(),
+            Ok(c) => format!("сессия завершена с кодом {c}"),
+            Err(e) => format!("не удалось запустить ssh: {e}"),
+        };
+        if let Some(db) = &self.db
+            && let Ok(row) = db.session_open(&target.to_string(), "shell", pid, started)
+        {
+            let _ = db.session_close(row, crate::daemon::now(), &reason);
+        }
+        self.say(format!("{target}: {reason}"));
+        self.dirty = true;
+    }
+
+    fn session_new_window(&mut self) {
+        let Some(t) = self.selected_target() else { return };
+        let argv = self.ssh_argv(&t, None);
+        let Some(cmd) = crate::session::terminal_command(&self.settings, &argv) else {
+            return self.alert(
+                "Нет эмулятора терминала",
+                "Не найден ни один эмулятор терминала.\nУкажите его в settings.toml, например:\n\n  terminal = [\"konsole\", \"-e\"]",
+            );
+        };
+        let mut c = std::process::Command::new(&cmd[0]);
+        c.args(&cmd[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
+        match c.spawn() {
+            Ok(mut child) => {
+                let pid = child.id();
+                self.say(format!("{}: сессия в новом окне ({})", t.key, cmd[0]));
+                let db_path = self.db.as_ref().and_then(|db| db.conn().path().map(PathBuf::from));
+                let key = t.key.to_string();
+                let started = crate::daemon::now();
+                // Journal from a thread: the window lives on its own.
+                std::thread::spawn(move || {
+                    let db = db_path.and_then(|p| Db::open(&p).ok());
+                    let row = db
+                        .as_ref()
+                        .and_then(|db| db.session_open(&key, "shell", Some(pid), started).ok());
+                    let reason = match child.wait() {
+                        Ok(st) if st.success() => "окно терминала закрыто".to_string(),
+                        Ok(st) => format!("окно терминала закрыто, код {}", st.code().unwrap_or(-1)),
+                        Err(e) => e.to_string(),
+                    };
+                    if let (Some(db), Some(row)) = (db, row) {
+                        let _ = db.session_close(row, crate::daemon::now(), &reason);
+                    }
+                });
+            }
+            Err(e) => self.alert("Не удалось открыть терминал", &format!("{}: {e}", cmd.join(" "))),
+        }
+    }
+
+    fn session_index(&self, id: u32) -> Option<usize> {
+        self.sessions.iter().position(|s| s.id == id)
+    }
+
+    fn top_session(&self) -> Option<usize> {
+        match self.windows.last()?.kind {
+            WinKind::Session(id) => self.session_index(id),
+            _ => None,
+        }
+    }
+
+    fn close_session_window(&mut self, id: u32) {
+        if let Some(i) = self.session_index(id) {
+            let mut s = self.sessions.remove(i);
+            s.close(self.db.as_ref(), "окно закрыто");
+        }
+        self.windows.retain(|w| w.kind != WinKind::Session(id));
+    }
+
+    /// Esc/close on a session window: ask first while it is alive.
+    fn request_close_window(&mut self, wi: usize) {
+        match self.windows[wi].kind {
+            WinKind::Session(id) => match self.session_index(id) {
+                Some(si) if self.sessions[si].alive() => {
+                    let key = self.sessions[si].target.clone();
+                    self.dialogs.push(Dialog::Ask {
+                        title: "Закрыть сессию".into(),
+                        text: format!("Сессия {key} ещё работает.\nЗакрыть её?"),
+                        buttons: vec![("~З~акрыть", Choice::CloseSession(id)), ("Отмена", Choice::Cancel)],
+                        focus: 1,
+                        target: None,
+                    });
+                }
+                _ => self.close_session_window(id),
+            },
+            _ => {
+                self.windows.remove(wi);
+            }
+        }
+    }
+
+    /// Keys while a session window has the keyboard.
+    fn session_key(&mut self, si: usize, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        // The way out: Ctrl+] (Konsole and others send it as Ctrl+5), Ctrl+Esc where the terminal tells it apart.
+        let release = match k.code {
+            KeyCode::Char(']') | KeyCode::Char('5') | KeyCode::Char('ъ') if ctrl => true,
+            KeyCode::Esc if ctrl => true,
+            _ => false,
+        };
+        if release {
+            self.captured = false;
+            self.say("сессия отпущена: Enter — вернуться, Esc — закрыть, F6 — другое окно");
+            return;
+        }
+        if k.code == KeyCode::Esc && self.settings.session_triple_esc {
+            let now = Instant::now();
+            self.esc_times
+                .retain(|t| now.duration_since(*t) < Duration::from_millis(500));
+            self.esc_times.push(now);
+            if self.esc_times.len() >= 3 {
+                self.esc_times.clear();
+                self.captured = false;
+                self.say("сессия отпущена (Esc Esc Esc)");
+                return;
+            }
+        }
+        let s = &mut self.sessions[si];
+        if !s.alive() {
+            if matches!(k.code, KeyCode::Esc | KeyCode::Enter) {
+                let id = s.id;
+                self.close_session_window(id);
+            }
+            return;
+        }
+        match k.code {
+            // Windows Terminal habit: Ctrl+C copies when something is selected, else it is ^C.
+            KeyCode::Char(c) if ctrl && latin(c) == 'c' && (s.sel.is_some() || shift) => {
+                if let Some(text) = s.selected_text() {
+                    s.sel = None;
+                    self.copy(&text);
+                }
+            }
+            KeyCode::Char(c) if ctrl && latin(c) == 'v' => self.paste_clipboard(),
+            KeyCode::Insert if shift => self.paste_clipboard(),
+            KeyCode::Insert if ctrl => {
+                if let Some(text) = s.selected_text() {
+                    self.copy(&text);
+                }
+            }
+            KeyCode::PageUp if shift => s.scroll(10),
+            KeyCode::PageDown if shift => s.scroll(-10),
+            _ => {
+                let app_cursor = s.pty.screen().screen().application_cursor();
+                if let Some(bytes) = super::termkeys::encode_key(k, app_cursor) {
+                    if s.scrolled() > 0 {
+                        s.scroll(-(s.scrolled() as isize));
+                    }
+                    s.sel = None;
+                    s.pty.write(&bytes);
+                }
+            }
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        if let Some(text) = self.clipboard.get() {
+            self.paste(&text);
         }
     }
 
@@ -684,13 +979,19 @@ impl App {
 
     fn ask_quit(&mut self) {
         let running = self.tunnels.values().filter(|t| t.phase.is_active()).count();
-        let text = if running == 0 {
-            "Выйти из Scomber?".to_string()
-        } else {
-            format!(
-                "Выйти из Scomber?\n\nРаботающие туннели ({running}) останутся в демоне.\nОстановить их можно отдельной кнопкой."
-            )
-        };
+        let live = self.sessions.iter().filter(|s| s.alive()).count();
+        let mut text = "Выйти из Scomber?".to_string();
+        if live > 0 || running > 0 {
+            text.push('\n');
+        }
+        if live > 0 {
+            text += &format!("\nОткрытые сессии ({live}) будут закрыты.");
+        }
+        if running > 0 {
+            text += &format!(
+                "\nРаботающие туннели ({running}) останутся в демоне.\nОстановить их можно отдельной кнопкой."
+            );
+        }
         let mut buttons = vec![("~В~ыйти", Choice::Quit)];
         if running > 0 {
             buttons.push(("~О~становить всё и выйти", Choice::QuitAndStop));
@@ -903,11 +1204,12 @@ impl App {
                     self.submit_form();
                 }
             }
-            Choice::Quit => self.quit = true,
+            Choice::Quit => self.quit_now(),
             Choice::QuitAndStop => {
                 self.daemon(Request::Shutdown, false);
-                self.quit = true;
+                self.quit_now();
             }
+            Choice::CloseSession(id) => self.close_session_window(id),
             Choice::StopDaemon => {
                 self.daemon(Request::Shutdown, false);
                 self.tunnels.clear();
@@ -938,6 +1240,13 @@ impl App {
         }
     }
 
+    fn quit_now(&mut self) {
+        for mut s in std::mem::take(&mut self.sessions) {
+            s.close(self.db.as_ref(), "Scomber закрыт");
+        }
+        self.quit = true;
+    }
+
     // ---- input ----
 
     pub fn on_event(&mut self, ev: Event) {
@@ -951,6 +1260,18 @@ impl App {
     }
 
     fn paste(&mut self, s: &str) {
+        if self.dialogs.is_empty()
+            && self.menu.is_none()
+            && let Some(si) = self.top_session()
+        {
+            let sess = &mut self.sessions[si];
+            if sess.alive() {
+                let bracketed = sess.pty.screen().screen().bracketed_paste();
+                sess.pty.write(&super::termkeys::encode_paste(s, bracketed));
+                self.captured = true;
+            }
+            return;
+        }
         if let Some(Dialog::Form { fields, focus, .. }) = self.dialogs.last_mut()
             && let Some(ed) = fields.get_mut(*focus).and_then(Field::editor)
         {
@@ -969,13 +1290,30 @@ impl App {
         if let Some(m) = self.menu {
             return self.menu_key(m, k);
         }
+        if let Some(si) = self.top_session() {
+            if self.captured {
+                return self.session_key(si, k);
+            }
+            // Released: Enter takes the keyboard back, Esc closes.
+            match k.code {
+                KeyCode::Enter => {
+                    self.captured = true;
+                    return;
+                }
+                KeyCode::Esc => {
+                    let wi = self.windows.len() - 1;
+                    return self.request_close_window(wi);
+                }
+                _ => {}
+            }
+        }
         // Global keys.
         match k.code {
             KeyCode::Esc => {
                 if self.windows.is_empty() {
                     self.ask_quit();
                 } else {
-                    self.windows.pop();
+                    self.request_close_window(self.windows.len() - 1);
                 }
                 return;
             }
@@ -992,7 +1330,14 @@ impl App {
                     match d {
                         1 => self.run(Cmd::ShowLibrary),
                         2 => self.run(Cmd::ShowLog),
-                        _ => {}
+                        n => {
+                            // Alt+4… : session windows by their number.
+                            if let Some(i) = self.windows.iter().position(|w| w.number() as u32 == n && n > 3) {
+                                let w = self.windows.remove(i);
+                                self.windows.push(w);
+                                self.captured = true;
+                            }
+                        }
                     }
                     return;
                 }
@@ -1015,6 +1360,7 @@ impl App {
             return;
         };
         match top {
+            WinKind::Session(_) => {}
             WinKind::Library => self.library_key(k, ctrl, shift),
             WinKind::Log | WinKind::Help => {
                 let len = if top == WinKind::Log {
@@ -1058,6 +1404,8 @@ impl App {
             KeyCode::Char(' ') | KeyCode::Enter => self.run(Cmd::Toggle),
             KeyCode::F(4) => self.run(Cmd::Edit),
             KeyCode::F(7) => self.run(Cmd::NewTarget),
+            KeyCode::F(8) if k.modifiers.contains(KeyModifiers::SHIFT) => self.run(Cmd::SessionNewWindow),
+            KeyCode::F(8) => self.run(Cmd::SessionFullTerminal),
             KeyCode::Insert if !ctrl => self.run(Cmd::NewTunnel),
             KeyCode::Insert => self.run(Cmd::CopyAddress),
             KeyCode::Delete => self.run(Cmd::Delete),
@@ -1263,6 +1611,9 @@ impl App {
             .rev()
             .find(|(r, _)| r.contains(Position::new(m.column, m.row)))
             .map(|(r, h)| (*r, *h));
+        if self.session_mouse(&m, hit) {
+            return;
+        }
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let double = self
@@ -1302,6 +1653,107 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Mouse over a session screen: selection, scrollback, or the remote program's own mouse.
+    /// Returns true when the event was used.
+    fn session_mouse(&mut self, m: &MouseEvent, hit: Option<(Rect, Hit)>) -> bool {
+        if self.menu.is_some() || !self.dialogs.is_empty() {
+            return false;
+        }
+        // A drag or release continues what a press on a session started, wherever the mouse is now.
+        if matches!(m.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_))
+            && let Some(si) = self.top_session()
+            && let Some(rect) = self.session_rect
+        {
+            let (col, row) = cell_in(rect, m.column, m.row);
+            let s = &mut self.sessions[si];
+            if self.mouse_to_remote {
+                let (mode, enc) = {
+                    let p = s.pty.screen();
+                    (p.screen().mouse_protocol_mode(), p.screen().mouse_protocol_encoding())
+                };
+                if let Some(b) = super::termkeys::encode_mouse(m, col, row, mode, enc) {
+                    s.pty.write(&b);
+                }
+                if matches!(m.kind, MouseEventKind::Up(_)) {
+                    self.mouse_to_remote = false;
+                }
+                return true;
+            }
+            if let Some(anchor) = s.selecting {
+                if matches!(m.kind, MouseEventKind::Up(_)) {
+                    s.selecting = None;
+                } else {
+                    s.sel = Some((anchor, (row, col)));
+                }
+                self.dirty = true;
+                return true;
+            }
+        }
+        let Some((rect, Hit::SessionScreen(wi))) = hit else {
+            return false;
+        };
+        let WinKind::Session(id) = self.windows[wi].kind else {
+            return false;
+        };
+        let Some(si) = self.session_index(id) else { return false };
+        let (col, row) = cell_in(rect, m.column, m.row);
+        let shift = m.modifiers.contains(KeyModifiers::SHIFT);
+        let (mode, enc, alt_screen) = {
+            let p = self.sessions[si].pty.screen();
+            (
+                p.screen().mouse_protocol_mode(),
+                p.screen().mouse_protocol_encoding(),
+                p.screen().alternate_screen(),
+            )
+        };
+        let remote_mouse = mode != vt100::MouseProtocolMode::None && !shift && self.sessions[si].alive();
+        match m.kind {
+            MouseEventKind::Down(b) => {
+                if wi + 1 != self.windows.len() {
+                    let w = self.windows.remove(wi);
+                    self.windows.push(w);
+                }
+                self.captured = true;
+                let s = &mut self.sessions[si];
+                if remote_mouse {
+                    if let Some(bytes) = super::termkeys::encode_mouse(m, col, row, mode, enc) {
+                        s.pty.write(&bytes);
+                        self.mouse_to_remote = true;
+                    }
+                } else if b == MouseButton::Left {
+                    s.selecting = Some((row, col));
+                    s.sel = None;
+                } else if b == MouseButton::Middle
+                    && let Some(text) = self.clipboard.get_primary()
+                {
+                    self.paste(&text);
+                }
+                self.dirty = true;
+                true
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = m.kind == MouseEventKind::ScrollUp;
+                let s = &mut self.sessions[si];
+                if remote_mouse {
+                    if let Some(bytes) = super::termkeys::encode_mouse(m, col, row, mode, enc) {
+                        s.pty.write(&bytes);
+                    }
+                } else if alt_screen && s.alive() {
+                    // Full-screen programs without mouse support: wheel as arrows, like most terminals.
+                    let key = if up { b"\x1b[A" } else { b"\x1b[B" };
+                    for _ in 0..3 {
+                        s.pty.write(key);
+                    }
+                } else {
+                    s.scroll(if up { 3 } else { -3 });
+                }
+                self.dirty = true;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1352,8 +1804,11 @@ impl App {
                 }
             }
             _ if !self.dialogs.is_empty() => {}
-            Hit::WinClose(i) => {
-                self.windows.remove(i);
+            Hit::WinClose(i) => self.request_close_window(i),
+            Hit::SessionScreen(i) => {
+                let w = self.windows.remove(i);
+                self.windows.push(w);
+                self.captured = true;
             }
             Hit::WinZoom(i) => {
                 let w = self.windows.remove(i);
@@ -1374,6 +1829,7 @@ impl App {
             }
             Hit::WinBody(i) => {
                 let w = self.windows.remove(i);
+                self.captured = matches!(w.kind, WinKind::Session(_));
                 self.windows.push(w);
             }
             Hit::ListRow(i, row) => {
@@ -1393,6 +1849,8 @@ impl App {
         self.area = f.area();
         self.hits.clear();
         self.cursor = None;
+        self.session_rect = None;
+        self.dirty = false;
         let buf = f.buffer_mut();
         let area = self.area;
         tv::desktop(buf, area);
@@ -1413,11 +1871,25 @@ impl App {
         let items: &[&str] = match (self.dialogs.last(), self.windows.last().map(|w| w.kind)) {
             (Some(Dialog::Form { .. }), _) => &["~Tab~ Поле", "~F2~ Сохранить", "~Esc~ Отмена", "~Ctrl+C/V/X~ Буфер"],
             (Some(_), _) => &["~Enter~ Выбрать", "~Esc~ Отмена"],
+            (None, Some(WinKind::Session(_))) if self.captured => &[
+                "~Ctrl+]~ Отпустить",
+                "~Ctrl+C~ Копировать / ^C",
+                "~Ctrl+V~ Вставить",
+                "~Shift+PgUp~ История",
+            ],
+            (None, Some(WinKind::Session(_))) => &[
+                "~Enter~ В сессию",
+                "~Esc~ Закрыть",
+                "~F6~ Окно",
+                "~F5~ Развернуть",
+                "~F10~ Меню",
+            ],
             (None, Some(WinKind::Library)) => &[
                 "~F1~ Помощь",
                 "~Space~ Вкл/выкл",
                 "~F4~ Изменить",
                 "~F7~ Цель",
+                "~Enter~ Сессия",
                 "~Ins~ Туннель",
                 "~Del~ Удалить",
                 "~Esc~ Закрыть",
@@ -1432,7 +1904,7 @@ impl App {
                 } else {
                     tv::pal::STATUS
                 };
-                tv::status_line(buf, area, &[], &m, st)
+                tv::status_line(buf, area, items, &m, st)
             }
             _ => tv::status_line(buf, area, items, &note, style),
         }
@@ -1474,7 +1946,14 @@ impl App {
             return;
         }
         tv::shadow(buf, r);
-        let inner = tv::frame(buf, r, w.title(), FrameKind::Window { active }, Some(w.number()), true);
+        let title = match w.kind {
+            WinKind::Session(id) => self
+                .session_index(id)
+                .map(|si| self.sessions[si].title())
+                .unwrap_or_else(|| "Сессия".into()),
+            _ => w.title().to_string(),
+        };
+        let inner = tv::frame(buf, r, &title, FrameKind::Window { active }, Some(w.number()), true);
         self.hits.push((r, Hit::WinBody(i)));
         self.hits.push((Rect::new(r.x, r.y, r.width, 1), Hit::WinTitle(i)));
         if active {
@@ -1482,6 +1961,30 @@ impl App {
             self.hits.push((Rect::new(r.right() - 5, r.y, 3, 1), Hit::WinZoom(i)));
         }
         match w.kind {
+            WinKind::Session(id) => {
+                let Some(si) = self.session_index(id) else { return };
+                let s = &mut self.sessions[si];
+                s.pty.resize(inner.height, inner.width);
+                let cur = s.render(buf, inner, active && self.captured);
+                if let Some(c) = cur {
+                    self.cursor = Some(c);
+                }
+                if s.scrolled() > 0 {
+                    let note = format!(" история: −{} ", s.scrolled());
+                    tv::text(
+                        buf,
+                        inner.right().saturating_sub(tv::width(&note) as u16 + 1),
+                        r.y,
+                        &note,
+                        20,
+                        pal::WIN,
+                    );
+                }
+                if active {
+                    self.session_rect = Some(inner);
+                }
+                self.hits.push((inner, Hit::SessionScreen(i)));
+            }
             WinKind::Library => self.draw_library(buf, i, inner, active),
             WinKind::Log => {
                 let h = inner.height as usize;
@@ -2060,6 +2563,14 @@ fn chrono_hms() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
 }
 
+/// Cell under the mouse inside `r`, clamped to it.
+fn cell_in(r: Rect, x: u16, y: u16) -> (u16, u16) {
+    (
+        x.saturating_sub(r.x).min(r.width.saturating_sub(1)),
+        y.saturating_sub(r.y).min(r.height.saturating_sub(1)),
+    )
+}
+
 fn mtime(p: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
@@ -2067,13 +2578,23 @@ fn mtime(p: &std::path::Path) -> Option<SystemTime> {
 pub fn help_text() -> &'static str {
     "~Библиотека~
   ↑ ↓ PgUp PgDn       выбор цели или туннеля
-  Space, Enter        поднять / остановить туннель
+  Enter               на цели — сессия в окне, на туннеле — вкл/выкл
+  F8, Shift+F8        сессия на весь терминал / в новом окне терминала
+  Space               поднять / остановить туннель
   F4                  изменить цель или туннель, комментарий
   F7                  новая цель        Ins   новый туннель
   Del                 удалить (с подтверждением)
   Ctrl+C, Ctrl+Ins    копировать user@host
   Alt+C               копировать команду ssh
   Ctrl+R              перезапустить туннель
+
+~Окно сессии~
+  Ctrl+]              отпустить клавиатуру (Ctrl+Esc, где терминал его различает)
+  Enter / Esc         после Ctrl+]: вернуться в сессию / закрыть окно
+  Ctrl+C              копировать выделение; без выделения — ^C на сервер
+  Ctrl+V, Shift+Ins   вставить        Shift+PgUp/PgDn  история
+  Мышь                выделение; Shift+мышь, если программа на сервере
+                      сама работает с мышью (mc, vim)
 
 ~Окна~
   F10, Alt+буква      меню (работает и в русской раскладке)

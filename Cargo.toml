@@ -34,6 +34,8 @@ toml = "1.2"
 toml_edit = "0.25"
 unicode-width = "0.2"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "time", "sync", "signal", "fs"] }
+vt100 = "0.18"
+portable-pty = "0.9"
 
 [dev-dependencies]
 tempfile = "3.27"

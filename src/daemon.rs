@@ -408,7 +408,7 @@ impl Daemon {
         .await;
         if let Some(db) = &self.db {
             let _ = db.conn().execute(
-                "UPDATE sessions SET ended_at = ?1, exit_reason = 'демон остановлен' WHERE ended_at IS NULL AND origin = 'own'",
+                "UPDATE sessions SET ended_at = ?1, exit_reason = 'демон остановлен' WHERE ended_at IS NULL AND origin = 'own' AND kind = 'tunnel'",
                 [now()],
             );
         }
@@ -477,7 +477,7 @@ pub async fn run(paths: Paths, library_path: std::path::PathBuf) -> anyhow::Resu
         Ok(db) => {
             // Sessions left open by a crash.
             let _ = db.conn().execute(
-                "UPDATE sessions SET ended_at = started_at, exit_reason = 'демон был прерван' WHERE ended_at IS NULL AND origin = 'own'",
+                "UPDATE sessions SET ended_at = started_at, exit_reason = 'демон был прерван' WHERE ended_at IS NULL AND origin = 'own' AND kind = 'tunnel'",
                 [],
             );
             Some(db)
