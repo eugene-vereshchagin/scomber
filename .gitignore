@@ -1,0 +1,3 @@
+/target/
+# the repository root .gitignore excludes every `bin/` directory (Python venv leftovers)
+!/src/bin/

@@ -1,0 +1,38 @@
+[package]
+name = "scomber"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "SSH targets, tunnels and sessions manager with a Turbo Vision style TUI"
+license = "MIT"
+readme = "../README.md"
+default-run = "scomber"
+
+[[bin]]
+name = "scomber"
+path = "src/main.rs"
+
+# Test helper: fake ssh used by integration tests. Not shipped in packages.
+[[bin]]
+name = "scomber-fake-ssh"
+path = "src/bin/scomber-fake-ssh.rs"
+test = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3.27"
+thiserror = "2"
+toml = "1.2"
+toml_edit = "0.25"
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
